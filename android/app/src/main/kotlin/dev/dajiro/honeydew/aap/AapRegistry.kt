@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// This file is new (not from Honeydew upstream): every live AAP instance Honeydew holds.
+//
+// A song can carry more than one AAP module, so more than one instance can run: this registry hands each a
+// handle (the Rust side's key) and owns the lifecycle — connect, activate, detach, close. Built on the main
+// thread; the audio thread never touches it (it calls the handle through `AapBridge`).
+
+package dev.dajiro.honeydew.aap
+
+import android.content.Context
+import android.util.Log
+
+/**
+ * The running AAP instances, by handle.
+ *
+ * A handle is `1, 2, 3, …` and never reused within a session: the Rust side keys its table by it, and a reused
+ * number would let a closed module's audio reach a new one.
+ */
+object AapRegistry {
+    private const val TAG = "HoneydewAap"
+
+    /** The activity's context, handed in once by `AapBridge.init`; discovery needs it, nothing else does. */
+    @Volatile
+    private var appContext: Context? = null
+
+    /** Remembers the context and lets the Rust side know it can open plugins. */
+    fun init(context: Context) {
+        appContext = context.applicationContext
+    }
+
+    /**
+     * Opens a plugin by its `unique-id`, for the Rust engine: it knows the id, not the [AapPluginInfo].
+     *
+     * Returns the handle, or 0 when the plugin is gone or could not start.
+     */
+    fun openByPluginId(pluginId: String, sampleRate: Int, blockSize: Int): Long {
+        val context = appContext ?: run {
+            Log.w(TAG, "openByPluginId before init")
+            return 0L
+        }
+        val host = AapHost(context)
+        val plugin = host.find(pluginId) ?: run {
+            Log.w(TAG, "no installed plugin $pluginId")
+            return 0L
+        }
+        return open(context, plugin, sampleRate, blockSize) ?: 0L
+    }
+
+    /** Shows a plugin's parameter panel. Called from the UI thread, from a rack card or the module browser. */
+    fun showEditor(pluginId: String) {
+        val context = appContext ?: run {
+            Log.w(TAG, "showEditor before init")
+            return
+        }
+        AapEditorPanel.show(context, pluginId)
+    }
+
+    /** Every installed plugin, for the module browser. */
+    fun installedPlugins(): List<AapPluginInfo> {
+        val context = appContext ?: return emptyList()
+        return AapHost(context).plugins()
+    }
+
+    private val byHandle = LinkedHashMap<Long, AapPluginInstance>()
+    private var nextHandle = 1L
+
+    /** Opens a plugin: bind, create, prepare, activate, then hand it to the audio thread. */
+    @Synchronized
+    fun open(
+        context: Context,
+        plugin: AapPluginInfo,
+        sampleRate: Int,
+        blockSize: Int,
+    ): Long? {
+        val instance = AapPluginInstance(context, plugin, sampleRate, blockSize)
+        try {
+            instance.connect()
+            instance.activate()
+        } catch (e: Exception) {
+            Log.w(TAG, "cannot open ${plugin.pluginId}: $e")
+            runCatching { instance.close() }
+            return null
+        }
+        val handle = nextHandle++
+        if (!AapBridge.attach(handle, instance)) {
+            Log.w(TAG, "attached to the audio thread failed for ${plugin.pluginId}")
+            runCatching { instance.close() }
+            return null
+        }
+        byHandle[handle] = instance
+        Log.i(TAG, "opened ${plugin.name} as $handle")
+        return handle
+    }
+
+    /** Closes a plugin: out of the audio thread first, then deactivate/destroy/unbind. */
+    @Synchronized
+    fun close(handle: Long) {
+        val instance = byHandle.remove(handle) ?: return
+        AapBridge.detach(handle)
+        runCatching { instance.close() }.onFailure { Log.w(TAG, "close of $handle failed: $it") }
+    }
+
+    /** Every open handle. */
+    @Synchronized
+    fun handles(): List<Long> = byHandle.keys.toList()
+
+    /** The instance behind a handle, for the editor's own UI. */
+    @Synchronized
+    fun instance(handle: Long): AapPluginInstance? = byHandle[handle]
+
+    /** Closes everything: a song closing, or the activity going away. */
+    @Synchronized
+    fun closeAll() {
+        for (handle in byHandle.keys.toList()) {
+            close(handle)
+        }
+    }
+}

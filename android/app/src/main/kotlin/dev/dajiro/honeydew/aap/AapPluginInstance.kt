@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// This file is new (not from Honeydew upstream): one AAP plugin instance — the bound service, the shared
+// memory it processes in, and the calls the audio thread makes.
+//
+// The protocol (AAP v4, from aap-core's docs/DEVELOPERS.md): bind the service, `beginCreate(pluginId, rate)`
+// for an instance id, `prepare(frames, ports)` then `prepareMemory(index, fd)` once per shared block,
+// `activate()`, and then one `process(id, timeout)` per audio block. `destroy()` releases it. The audio thread
+// only ever touches the shared memory and the one binder call, never the Kotlin objects that set it up.
+
+package dev.dajiro.honeydew.aap
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.IBinder
+import android.os.MemoryFile
+import android.os.ParcelFileDescriptor
+import android.util.Log
+import org.androidaudioplugin.AudioPluginInterface
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/** Why an AAP instance could not be brought up. */
+class AapException(message: String) : Exception(message)
+
+/**
+ * One running AAP plugin.
+ *
+ * Construction binds the service and creates the plugin instance; [activate] then prepares the shared memory
+ * and starts processing. All methods are called from the audio thread except [connect]/[close], which the
+ * engine calls when a module is added or removed.
+ */
+class AapPluginInstance(
+    private val context: Context,
+    private val plugin: AapPluginInfo,
+    /** The sample rate the engine runs at. */
+    private val sampleRate: Int,
+    /** Frames per [process] call: the engine's block size. */
+    private val blockSize: Int,
+    /**
+     * The plugin's audio ports, in its own order.
+     *
+     * AAP v4 does not list buses in the metadata: an `Effect` has stereo in and out, an `Instrument` only
+     * stereo out. A plugin with other buses declares the buses extension, which this host does not implement —
+     * such a plugin is refused rather than fed the wrong layout.
+     */
+    private val inputPorts: Int = if (plugin.isInstrument) 0 else 2,
+    private val outputPorts: Int = 2,
+) {
+    /**
+     * One audio port's shared memory.
+     *
+     * `bytes` is a staging buffer, not the shared memory itself: `MemoryFile` exposes its contents only through
+     * `readBytes` / `writeBytes`, so every block is copied in and out of this array. Mapping the descriptor with
+     * `mmap` would avoid the copy, but it needs `SharedMemory` (API 27) or JNI, and the copy is small next to the
+     * binder round trip it accompanies.
+     */
+    private class Port(val memory: MemoryFile, val bytes: ByteArray) {
+        val buffer: ByteBuffer = ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder())
+    }
+
+    @Volatile
+    private var service: AudioPluginInterface? = null
+    private var instanceId = -1
+    private val inputs = mutableListOf<Port>()
+    private val outputs = mutableListOf<Port>()
+    private var midi: Port? = null
+    @Volatile
+    private var connected = false
+    @Volatile
+    private var active = false
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            service = AudioPluginInterface.Stub.asInterface(binder)
+            synchronized(this@AapPluginInstance) {
+                connected = true
+                (this@AapPluginInstance as java.lang.Object).notifyAll()
+            }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            service = null
+            connected = false
+        }
+    }
+
+    /**
+     * Binds the plugin's service and waits for it, up to `timeoutMs`. Called off the audio thread.
+     *
+     * Android's `bindService` is asynchronous; blocking here is what AAP hosts do, because a module cannot make
+     * sound before its service answers.
+     */
+    fun connect(timeoutMs: Long = 5000) {
+        val intent = Intent(AapHost.ACTION_AAP_SERVICE).setComponent(plugin.service)
+        if (!context.bindService(intent, connection, Context.BIND_AUTO_CREATE)) {
+            throw AapException("bindService refused for ${plugin.packageName}")
+        }
+        synchronized(this) {
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (!connected) {
+                val left = deadline - System.currentTimeMillis()
+                if (left <= 0) throw AapException("${plugin.packageName} service did not answer in ${timeoutMs}ms")
+                try {
+                    (this as java.lang.Object).wait(left)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw AapException("interrupted while binding ${plugin.packageName}")
+                }
+            }
+        }
+        val svc = service ?: throw AapException("no service for ${plugin.packageName}")
+        instanceId = try {
+            svc.beginCreate(plugin.pluginId, sampleRate)
+        } catch (e: Exception) {
+            throw AapException("beginCreate failed: $e")
+        }
+        if (instanceId <= 0) throw AapException("beginCreate returned $instanceId")
+    }
+
+    /**
+     * Prepares the shared memory and activates. `ports` counts the plugin's audio ports (in + out) plus its MIDI
+     * port; the order is the plugin's own, so the caller must pass it from the metadata.
+     */
+    fun activate(portCount: Int = inputPorts + outputPorts + 1) {
+        val svc = service ?: throw AapException("not connected")
+        try {
+            svc.prepare(instanceId, blockSize, portCount)
+        } catch (e: Exception) {
+            throw AapException("prepare failed: $e")
+        }
+        // The audio ports, then one MIDI port (not audio, so its block is a single small page).
+        var index = 0
+        for (i in 0 until inputPorts) {
+            val p = allocate(blockSize * FRAME_BYTES)
+            inputs += p
+            attach(svc, index++, p)
+        }
+        for (i in 0 until outputPorts) {
+            val p = allocate(blockSize * FRAME_BYTES)
+            outputs += p
+            attach(svc, index++, p)
+        }
+        val m = allocate(MIDI_BYTES)
+        midi = m
+        attach(svc, index, m)
+        try {
+            svc.activate(instanceId)
+        } catch (e: Exception) {
+            throw AapException("activate failed: $e")
+        }
+        active = true
+    }
+
+    /** A port's shared memory: a `MemoryFile` of `size` bytes, plus the staging array it is copied through. */
+    private fun allocate(size: Int): Port = Port(MemoryFile(null, size), ByteArray(size))
+
+    /**
+     * Hands one port's memory to the plugin. `MemoryFile`'s descriptor is dup'd by binder; the host keeps the
+     * buffer it writes into, so the two sides share the same pages.
+     */
+    private fun attach(svc: AudioPluginInterface, index: Int, port: Port) {
+        val fd: ParcelFileDescriptor = try {
+            // MemoryFile has no public fd getter before API 27; the reflection is what AAP hosts do.
+            val method = MemoryFile::class.java.getDeclaredMethod("getFileDescriptor")
+            method.isAccessible = true
+            ParcelFileDescriptor.dup(method.invoke(port.memory) as java.io.FileDescriptor)
+        } catch (e: Exception) {
+            throw AapException("cannot get a descriptor for port $index: $e")
+        }
+        try {
+            svc.prepareMemory(instanceId, index, fd)
+        } catch (e: Exception) {
+            throw AapException("prepareMemory($index) failed: $e")
+        } finally {
+            // The plugin's side has its own copy now.
+            fd.close()
+        }
+    }
+
+    /**
+     * Processes one block: copies `inLeft`/`inRight` into the input ports, calls `process`, and copies the
+     * output ports back out. Called on the audio thread.
+     */
+    fun process(
+        inLeft: FloatArray,
+        inRight: FloatArray,
+        outLeft: FloatArray,
+        outRight: FloatArray,
+        frames: Int,
+    ): Boolean {
+        if (!active) return false
+        val svc = service ?: return false
+        val n = minOf(frames, blockSize)
+
+        // Input: interleaved stereo from the two arrays. An instrument has no audio input, so nothing is written.
+        inputs.firstOrNull()?.let { input ->
+            input.buffer.clear()
+            for (i in 0 until n) {
+                input.buffer.putFloat(inLeft[i])
+                input.buffer.putFloat(inRight[i])
+            }
+            // The staging array is what the plugin reads: copy it into the shared memory.
+            try {
+                input.memory.writeBytes(input.bytes, 0, 0, n * FRAME_BYTES)
+            } catch (e: Exception) {
+                Log.w(TAG, "writing the input port failed: $e")
+                return false
+            }
+        }
+
+        return try {
+            svc.process(instanceId, PROCESS_TIMEOUT_NS)
+            // Output: de-interleave.
+            val output = outputs.firstOrNull()
+            if (output != null) {
+                try {
+                    output.memory.readBytes(output.bytes, 0, 0, n * FRAME_BYTES)
+                } catch (e: Exception) {
+                    Log.w(TAG, "reading the output port failed: $e")
+                    return false
+                }
+                output.buffer.clear()
+                for (i in 0 until n) {
+                    outLeft[i] = output.buffer.getFloat()
+                    outRight[i] = output.buffer.getFloat()
+                }
+            }
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "process failed: $e")
+            active = false
+            false
+        }
+    }
+
+    /** Deactivates and destroys the instance, then unbinds. Called off the audio thread. */
+    fun close() {
+        val svc = service
+        if (svc != null && instanceId > 0) {
+            try {
+                if (active) svc.deactivate(instanceId)
+            } catch (e: Exception) {
+                Log.w(TAG, "deactivate failed: $e")
+            }
+            try {
+                svc.destroy(instanceId)
+            } catch (e: Exception) {
+                Log.w(TAG, "destroy failed: $e")
+            }
+        }
+        active = false
+        instanceId = -1
+        inputs.forEach { runCatching { it.memory.close() } }
+        outputs.forEach { runCatching { it.memory.close() } }
+        midi?.let { runCatching { it.memory.close() } }
+        inputs.clear()
+        outputs.clear()
+        midi = null
+        if (connected) {
+            runCatching { context.unbindService(connection) }
+        }
+        connected = false
+        service = null
+    }
+
+    /** Whether the plugin is still processing. */
+    fun isAlive(): Boolean = active && (service?.let { runCatching { it.isPluginAlive(instanceId) }.getOrDefault(false) } ?: false)
+
+    companion object {
+        private const val TAG = "HoneydewAap"
+
+        /** Interleaved stereo, one float per sample. */
+        private const val CHANNELS = 2
+        private const val FLOATS_PER_SAMPLE = 1
+        private const val BYTES_PER_FLOAT = 4
+        /** One frame across both channels: what one interleaved stereo sample takes. */
+        private const val FRAME_BYTES = CHANNELS * BYTES_PER_FLOAT
+
+        /** A MIDI block: 3-byte messages, one page is plenty for a block. */
+        private const val MIDI_BYTES = 4096
+
+        /** The binder call's timeout: one block at 48 kHz is ~2.7 ms at 128 frames, so 5 ms is generous. */
+        private const val PROCESS_TIMEOUT_NS = 5_000_000L
+    }
+}

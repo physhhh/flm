@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// This file is new (not from Honeydew upstream): the Rust side of the AAP (Android Audio Plugin) bridge.
+//
+// Two directions meet here:
+//   * the **audio thread calls Kotlin** — `process(float[], …)` once a block per handle, which is the hot path;
+//   * the **engine calls Kotlin** — `AapRegistry.openByPluginId` to start a plugin when a module is added, and
+//     `AapRegistry.close` when it is removed. Both of those run on the main thread, never on the audio path.
+//
+// Kotlin passes the app's `Context` in with `AapBridge.nativeInit`; without it the open direction cannot work
+// (Android needs a Context to query packages and bind services).
+
+//! The bridge between Honeydew's audio engine and the AAP plugins running in other apps.
+
+#![cfg(target_os = "android")]
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use jni::objects::{GlobalRef, JObject, JValue};
+use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
+use jni::{JNIEnv, JavaVM};
+
+/// The attached instances, by handle: what the audio thread walks.
+static INSTANCES: OnceLock<Mutex<BTreeMap<i64, GlobalRef>>> = OnceLock::new();
+/// How many are attached: read every block as a fast path, so an empty chain costs one atomic load.
+static COUNT: AtomicUsize = AtomicUsize::new(0);
+/// The JVM, for attaching the audio thread; set on the first attach.
+static VM: OnceLock<JavaVM> = OnceLock::new();
+/// The app context, for the open/close direction.
+static CONTEXT: OnceLock<GlobalRef> = OnceLock::new();
+
+/// Kotlin's class and the method the audio thread calls on it.
+const CLASS: &str = "dev/dajiro/honeydew/aap/AapPluginInstance";
+const METHOD: &str = "process";
+/// `boolean process(float[], float[], float[], float[], int)`.
+const SIGNATURE: &str = "([F[F[F[FI)Z";
+
+/// `AapRegistry`, for the main-thread direction.
+const REGISTRY: &str = "dev/dajiro/honeydew/aap/AapRegistry";
+
+fn instances() -> &'static Mutex<BTreeMap<i64, GlobalRef>> {
+    INSTANCES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Whether any AAP plugin is in the chain.
+pub fn attached() -> bool {
+    COUNT.load(Ordering::Acquire) != 0
+}
+
+/// How many are in the chain.
+pub fn attached_count() -> usize {
+    COUNT.load(Ordering::Acquire)
+}
+
+/// Whether the open direction is ready (the Context arrived).
+pub fn ready() -> bool {
+    CONTEXT.get().is_some()
+}
+
+/// Keeps the app's context. Called from `AapBridge.nativeInit` on the main thread.
+pub fn set_context(env: &mut JNIEnv, context: &JObject) -> bool {
+    if let Ok(vm) = env.get_java_vm() {
+        let _ = VM.set(vm);
+    }
+    match env.new_global_ref(context) {
+        Ok(reference) => {
+            let _ = CONTEXT.set(reference);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Registers an instance Kotlin built. Called from `AapBridge.nativeAttach` on the main thread.
+pub fn attach(env: &mut JNIEnv, handle: i64, instance: &JObject) -> bool {
+    if let Ok(vm) = env.get_java_vm() {
+        let _ = VM.set(vm);
+    }
+    let Ok(reference) = env.new_global_ref(instance) else {
+        return false;
+    };
+    let Ok(mut map) = instances().lock() else {
+        return false;
+    };
+    map.insert(handle, reference);
+    COUNT.store(map.len(), Ordering::Release);
+    true
+}
+
+/// Forgets a handle. Called from `AapBridge.nativeDetach`.
+pub fn detach(handle: i64) {
+    if let Ok(mut map) = instances().lock() {
+        map.remove(&handle);
+        COUNT.store(map.len(), Ordering::Release);
+    }
+}
+
+/// Starts a plugin by its `unique-id`, for a module the song added.
+///
+/// Runs on the caller's thread (the UI thread), never on the audio path: it binds a service and waits for it.
+/// Returns the handle, or 0 when the plugin is not installed or could not start.
+pub fn open(plugin_id: &str, sample_rate: i32, block_size: i32) -> i64 {
+    let (Some(vm), Some(context)) = (VM.get(), CONTEXT.get()) else {
+        return 0;
+    };
+    let Ok(mut env) = vm.attach_current_thread_permanently() else {
+        return 0;
+    };
+    let Ok(class) = env.find_class(REGISTRY) else {
+        return 0;
+    };
+    let Ok(id) = env.new_string(plugin_id) else {
+        return 0;
+    };
+    let call = env.call_static_method(
+        class,
+        "openByPluginId",
+        "(Landroid/content/Context;Ljava/lang/String;II)J",
+        &[
+            JValue::Object(context.as_obj()),
+            JValue::Object(&id.into()),
+            JValue::Int(sample_rate),
+            JValue::Int(block_size),
+        ],
+    );
+    match call {
+        Ok(value) => value.j().unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+/// Stops a plugin: out of the audio thread, then deactivate/destroy/unbind. Runs on the caller's thread.
+pub fn close(handle: i64) {
+    let (Some(vm), Some(_)) = (VM.get(), CONTEXT.get()) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread_permanently() else {
+        return;
+    };
+    let Ok(class) = env.find_class(REGISTRY) else {
+        return;
+    };
+    let _ = env.call_static_method(class, "close", "(J)V", &[JValue::Long(handle)]);
+}
+
+/// Initializes the Kotlin side once the Activity exists: `AapBridge.init(context)` remembers the app context
+/// and calls back into `nativeInit`.
+///
+/// Called from `android_main` right after the Activity is stored. A failure only means AAP is unavailable; the
+/// rest of the app runs as before.
+pub fn install() {
+    let result = crate::android::with_activity(|env, activity| {
+        let class = env.find_class("dev/dajiro/honeydew/aap/AapBridge")?;
+        env.call_static_method(
+            class,
+            "init",
+            "(Landroid/content/Context;)V",
+            &[JValue::Object(activity)],
+        )?;
+        Ok(())
+    });
+    if result.is_err() {
+        // The library is in the APK, so this is a missing class or a Kotlin exception; AAP stays off.
+        log::warn!("AAP: init failed, plugins are unavailable");
+    }
+}
+
+/// Every installed plugin's id, for the module browser: `AapRegistry.installedPlugins()`.
+///
+/// Returns the ids only; names and parameter lists are the UI's business, and it can ask again.
+pub fn installed_ids() -> Vec<String> {
+    let (Some(vm), Some(_)) = (VM.get(), CONTEXT.get()) else {
+        return Vec::new();
+    };
+    let Ok(mut env) = vm.attach_current_thread_permanently() else {
+        return Vec::new();
+    };
+    let Ok(class) = env.find_class(REGISTRY) else {
+        return Vec::new();
+    };
+    let Ok(list) = env.call_static_method(class, "installedPlugins", "()Ljava/util/List;", &[]) else {
+        return Vec::new();
+    };
+    let Ok(list) = list.l() else {
+        return Vec::new();
+    };
+    let Ok(size) = env.call_method(&list, "size", "()I", &[]) else {
+        return Vec::new();
+    };
+    let n = size.i().unwrap_or(0);
+    let mut out = Vec::with_capacity(n.max(0) as usize);
+    for i in 0..n {
+        let Ok(element) = env.call_method(&list, "get", "(I)Ljava/lang/Object;", &[JValue::Int(i)]) else {
+            continue;
+        };
+        let Ok(element) = element.l() else {
+            continue;
+        };
+        // `getPluginId()` on the data class.
+        let Ok(id) = env.call_method(&element, "getPluginId", "()Ljava/lang/String;", &[]) else {
+            continue;
+        };
+        let Ok(id) = id.l() else {
+            continue;
+        };
+        if let Ok(text) = env.get_string(&id.into()) {
+            out.push(text.into());
+        }
+    }
+    out
+}
+
+/// Processes one block through every attached plugin, in turn (a chain).
+///
+/// `left` and `right` are the output buffers: each plugin is an effect, so they are read as its input and
+/// written with its output. Returns false when nothing is attached or no plugin took the block.
+pub fn process(left: &mut [f32], right: &mut [f32]) -> bool {
+    if !attached() {
+        return false;
+    }
+    let Some(vm) = VM.get() else {
+        return false;
+    };
+    let frames = left.len().min(right.len());
+    if frames == 0 {
+        return false;
+    }
+    // The audio thread is attached once, then reused: `permanently` keeps it attached for the thread's life.
+    let Ok(mut env) = vm.attach_current_thread_permanently() else {
+        return false;
+    };
+
+    // Copy the handles out under the lock, then release it: `process` must not run while the map is held.
+    let handles: Vec<i64> = match instances().lock() {
+        Ok(map) => map.keys().copied().collect(),
+        Err(_) => return false,
+    };
+    let mut any = false;
+    for handle in handles {
+        // Looked up per handle: Kotlin may detach one between two blocks.
+        let reference = match instances().lock() {
+            Ok(map) => match map.get(&handle) {
+                Some(r) => r.clone(),
+                None => continue,
+            },
+            Err(_) => continue,
+        };
+        match run_one(&mut env, reference.as_obj(), left, right, frames) {
+            Ok(()) => any = true,
+            Err(_) => {
+                // A dead binder is not coming back within this block; drop it and let the host re-attach.
+                detach(handle);
+            }
+        }
+    }
+    any
+}
+
+/// One plugin's block: four arrays in and out, one binder call.
+fn run_one(
+    env: &mut JNIEnv,
+    instance: &JObject,
+    left: &mut [f32],
+    right: &mut [f32],
+    frames: usize,
+) -> Result<(), jni::errors::Error> {
+    let left_in = env.new_float_array(frames as i32)?;
+    let right_in = env.new_float_array(frames as i32)?;
+    let left_out = env.new_float_array(frames as i32)?;
+    let right_out = env.new_float_array(frames as i32)?;
+    env.set_float_array_region(&left_in, 0, left)?;
+    env.set_float_array_region(&right_in, 0, right)?;
+    let ok = env
+        .call_method(
+            instance,
+            METHOD,
+            SIGNATURE,
+            &[
+                JValue::Object(&left_in),
+                JValue::Object(&right_in),
+                JValue::Object(&left_out),
+                JValue::Object(&right_out),
+                JValue::Int(frames as jint),
+            ],
+        )?
+        .z()?;
+    if ok {
+        env.get_float_array_region(&left_out, 0, left)?;
+        env.get_float_array_region(&right_out, 0, right)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// The JNI entry points Kotlin calls. Their names must match `dev.dajiro.honeydew.aap.AapBridge`.
+// ---------------------------------------------------------------------------------------------
+
+/// `AapBridge.nativeInit(context: Context)`
+#[no_mangle]
+pub extern "system" fn Java_dev_dajiro_honeydew_aap_AapBridge_nativeInit<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JObject<'local>,
+    context: JObject<'local>,
+) {
+    set_context(&mut env, &context);
+}
+
+/// `AapBridge.nativeAttach(handle: Long, instance: AapPluginInstance): Boolean`
+#[no_mangle]
+pub extern "system" fn Java_dev_dajiro_honeydew_aap_AapBridge_nativeAttach<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JObject<'local>,
+    handle: jlong,
+    instance: JObject<'local>,
+) -> jboolean {
+    if attach(&mut env, handle, &instance) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+/// `AapBridge.nativeDetach(handle: Long)`
+#[no_mangle]
+pub extern "system" fn Java_dev_dajiro_honeydew_aap_AapBridge_nativeDetach<'local>(
+    _env: JNIEnv<'local>,
+    _class: JObject<'local>,
+    handle: jlong,
+) {
+    detach(handle);
+}
+
+/// `AapBridge.nativeAttached(): Int`
+#[no_mangle]
+pub extern "system" fn Java_dev_dajiro_honeydew_aap_AapBridge_nativeAttached<'local>(
+    _env: JNIEnv<'local>,
+    _class: JObject<'local>,
+) -> jint {
+    attached_count() as jint
+}

@@ -1,0 +1,29 @@
+[package]
+name = "ott"
+description = "OTT: a three-band up/down compressor, after Xfer Records' OTT, as a VST3 / CLAP plugin"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+doctest = false
+
+[features]
+default = ["editor"]
+# The plugin's editor (the small effects' shared one, `lemon-small-fx`).
+editor = ["os-plugkit/gui", "lemon-small-fx/editor"]
+# Compiled into the app: no exported plugin entry points (they would clash with the other built-in plugins).
+linked = []
+# Honeydew: the editor draws into the rack card (`os-plugkit`'s `embed`).
+embed = ["lemon-small-fx/embed"]
+
+[dependencies]
+nih_plug = { path = "../../nih-plug" }
+lemon-small-fx = { path = "../lemon-small-fx" }
+os-plugkit = { path = "../os-plugkit" }
+os-ui = { path = "../os-ui" }
+
+# Upstream allows a lint that Rust 1.91 (Honeydew's CI) does not know yet.
+[lints.rust]
+unknown_lints = "allow"

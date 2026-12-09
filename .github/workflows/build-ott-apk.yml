@@ -1,0 +1,41 @@
+# Builds an installable (debug-signed) Honeydew APK with the built-in Lemon OTT, without the 1.4 GB of sounds
+# (-base: the app downloads them). Drop this at .github/workflows/build-ott-apk.yml in a fork and press Run workflow.
+name: Build OTT APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.91.0
+        with:
+          targets: aarch64-linux-android, armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-arm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Android build tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y libclang-dev
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.0.13004108'
+          cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Build the APK (debug signing, no sounds)
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.0.13004108"
+          # 新加的 path 依赖会让 Cargo.lock 变化，官方脚本带 --locked 会直接报错；这里是 CI 的一次性构建，去掉它让 cargo 自动补锁。
+          sed -i 's/ --locked//' tools/android-dist.sh
+          tools/android-dist.sh --base
+      - uses: actions/upload-artifact@v4
+        with:
+          name: honeydew-ott-apk
+          path: target/honeydew-android-*-arm*-debug.apk
