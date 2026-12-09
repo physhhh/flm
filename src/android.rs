@@ -632,7 +632,7 @@ fn android_main(app: AndroidApp) {
     crate::android_text::reset();
     *ACTIVITY.lock().expect("activity lock") = Some(app.clone());
     // AAP plugins live in other apps: the bridge needs this Activity's context before it can query or bind them.
-    crate::aap::install();
+    let _ = crate::aap::install();
     if let Some(index) = asset_bytes(
         "content/index.json",
         crate::content::bundle::MAX_INDEX_BYTES,
