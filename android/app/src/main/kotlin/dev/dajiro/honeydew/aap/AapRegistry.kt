@@ -100,6 +100,13 @@ object AapRegistry {
         runCatching { instance.close() }.onFailure { Log.w(TAG, "close of $handle failed: $it") }
     }
 
+    /** Closes the plugin with this `unique-id`: a module stores the id, not the handle. */
+    @Synchronized
+    fun closeByPluginId(pluginId: String) {
+        val handle = byHandle.entries.firstOrNull { it.value.pluginId == pluginId }?.key ?: return
+        close(handle)
+    }
+
     /** Every open handle. */
     @Synchronized
     fun handles(): List<Long> = byHandle.keys.toList()
