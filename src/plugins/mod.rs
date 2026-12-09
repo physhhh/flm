@@ -10,6 +10,8 @@
 //! they load like any Linux plugin.
 
 pub mod builtin;
+#[cfg(target_os = "android")]
+pub mod aap_host;
 mod engine;
 pub(crate) use engine::{begin_callback, lock_stats};
 mod host;
