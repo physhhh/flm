@@ -281,7 +281,10 @@ class AapPluginInstance(
         /** A MIDI block: 3-byte messages, one page is plenty for a block. */
         private const val MIDI_BYTES = 4096
 
-        /** The binder call's timeout: one block at 48 kHz is ~2.7 ms at 128 frames, so 5 ms is generous. */
-        private const val PROCESS_TIMEOUT_NS = 5_000_000L
+        /**
+         * The binder call's timeout in nanoseconds: one block at 48 kHz is ~2.7 ms at 128 frames, so 5 ms is
+         * generous. An `Int` because the AIDL takes `int timeoutInNanoseconds`.
+         */
+        private const val PROCESS_TIMEOUT_NS = 5_000_000
     }
 }
