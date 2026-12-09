@@ -30,7 +30,24 @@ pub struct Available {
 /// Empty when the bridge is not ready (no Context yet) or nothing is installed, which is the normal case: Android
 /// devices have no AAP plugins unless the user installed one.
 pub fn available() -> Vec<Available> {
-    crate::aap::installed_ids()
+    // A status row rather than an empty list: the browser drops a section with no entries, so "no plugins"
+    // and "the bridge never started" looked identical — both simply absent. This says which it is.
+    if !crate::aap::ready() {
+        return vec![Available {
+            uid: STATUS_NOT_READY,
+            name: "AAP is not available: the bridge did not start",
+            instrument: false,
+        }];
+    }
+    let ids = crate::aap::installed_ids();
+    if ids.is_empty() {
+        return vec![Available {
+            uid: STATUS_NONE,
+            name: "No AAP plugins are installed",
+            instrument: false,
+        }];
+    }
+    (ids)
         .into_iter()
         .map(|plugin_id| {
             let uid = crate::song::plugin::intern(&format!("aap:{plugin_id}"));
@@ -55,6 +72,16 @@ pub fn is_aap(uid: &str) -> bool {
     uid.starts_with("aap:")
 }
 
+/// The row shown when the bridge never started; not a plugin.
+pub const STATUS_NOT_READY: &str = "aap:#bridge-not-ready";
+/// The row shown when the bridge works but the device has no AAP plugins.
+pub const STATUS_NONE: &str = "aap:#no-plugins";
+
+/// Whether `uid` is one of [`available`]'s status rows rather than a plugin.
+pub fn is_status(uid: &str) -> bool {
+    uid == STATUS_NOT_READY || uid == STATUS_NONE
+}
+
 /// The `unique-id` behind a `aap:<unique-id>` uid.
 fn plugin_id(uid: &str) -> Option<&str> {
     uid.strip_prefix("aap:").filter(|s| !s.is_empty())
@@ -65,6 +92,9 @@ fn plugin_id(uid: &str) -> Option<&str> {
 /// The module exists before the plugin starts, and is removed again when the plugin does not: a card that cannot
 /// make sound would only confuse.
 pub fn add(rack: &mut Rack, channel_id: i32, uid: &str, index: usize) -> Result<i32, String> {
+    if is_status(uid) {
+        return Err("That row is a status message, not a plugin".to_string());
+    }
     let plugin_id = plugin_id(uid).ok_or_else(|| format!("{uid} is not an AAP plugin"))?;
     let handle = crate::aap::open(plugin_id, SAMPLE_RATE, BLOCK_SIZE);
     if handle == 0 {
