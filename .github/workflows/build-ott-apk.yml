@@ -29,7 +29,7 @@ jobs:
         run: |
           set -euo pipefail
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.0.13004108"
-          chmod +x tools/*.sh
+          chmod +x tools/*.sh android/gradlew
           sed -i 's/ --locked//' tools/android-dist.sh
           tools/android-dist.sh --base
       - uses: actions/upload-artifact@v4
