@@ -35,6 +35,7 @@ object AapBridge {
             Log.w(TAG, "libhoneydew.so has no AAP bridge: $e")
             false
         }
+        return loaded
     }
 
     /**
@@ -73,9 +74,12 @@ object AapBridge {
     }
 
     /** How many handles the audio thread is running. */
-    fun attachedCount(): Int = loaded && try {
-        nativeAttached()
-    } catch (e: Throwable) {
-        0
+    fun attachedCount(): Int {
+        if (!loaded) return 0
+        return try {
+            nativeAttached()
+        } catch (e: Throwable) {
+            0
+        }
     }
 }
