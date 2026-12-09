@@ -162,7 +162,7 @@ pub fn install() {
     });
     if result.is_err() {
         // The library is in the APK, so this is a missing class or a Kotlin exception; AAP stays off.
-        log::warn!("AAP: init failed, plugins are unavailable");
+        eprintln!("AAP: init failed, plugins are unavailable");
     }
 }
 
