@@ -9,7 +9,7 @@
 #![cfg(target_os = "android")]
 
 use crate::song::plugin::{PLUGIN_EFFECT, PluginRef};
-use crate::song::rack::Rack;
+use crate::song::Rack;
 
 /// What the engine runs at when a plugin starts. The shared memory is sized from it and the block size, and
 /// `AapPluginInstance.process` takes the smaller of the two per block.
@@ -92,7 +92,7 @@ pub fn add(rack: &mut Rack, channel_id: i32, uid: &str, index: usize) -> Result<
 }
 
 /// Stops the AAP plugin behind `module`, if it hosts one; called when its card is removed.
-pub fn stop(module: &crate::song::rack::ModuleInstance) {
+pub fn stop(module: &crate::song::ModuleInstance) {
     let Some(plugin) = module.file.plugin.as_deref() else {
         return;
     };
