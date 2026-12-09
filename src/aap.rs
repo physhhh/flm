@@ -166,6 +166,31 @@ pub fn install() {
     }
 }
 
+/// Stops the plugin with this `unique-id`, when a module of it is removed.
+///
+/// The module keeps the id, not the handle (a song is saved and reloaded), so the handle is looked up on the other
+/// side: `AapRegistry.closeByPluginId`.
+pub fn close_by_plugin_id(plugin_id: &str) {
+    let (Some(vm), Some(_)) = (VM.get(), CONTEXT.get()) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread_permanently() else {
+        return;
+    };
+    let Ok(class) = env.find_class(REGISTRY) else {
+        return;
+    };
+    let Ok(id) = env.new_string(plugin_id) else {
+        return;
+    };
+    let _ = env.call_static_method(
+        class,
+        "closeByPluginId",
+        "(Ljava/lang/String;)V",
+        &[JValue::Object(&id.into())],
+    );
+}
+
 /// Every installed plugin's id, for the module browser: `AapRegistry.installedPlugins()`.
 ///
 /// Returns the ids only; names and parameter lists are the UI's business, and it can ask again.
