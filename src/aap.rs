@@ -297,7 +297,7 @@ fn run_one(
 // ---------------------------------------------------------------------------------------------
 
 /// `AapBridge.nativeInit(context: Context)`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_dajiro_honeydew_aap_AapBridge_nativeInit<'local>(
     mut env: JNIEnv<'local>,
     _class: JObject<'local>,
@@ -307,7 +307,7 @@ pub extern "system" fn Java_dev_dajiro_honeydew_aap_AapBridge_nativeInit<'local>
 }
 
 /// `AapBridge.nativeAttach(handle: Long, instance: AapPluginInstance): Boolean`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_dajiro_honeydew_aap_AapBridge_nativeAttach<'local>(
     mut env: JNIEnv<'local>,
     _class: JObject<'local>,
@@ -322,7 +322,7 @@ pub extern "system" fn Java_dev_dajiro_honeydew_aap_AapBridge_nativeAttach<'loca
 }
 
 /// `AapBridge.nativeDetach(handle: Long)`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_dajiro_honeydew_aap_AapBridge_nativeDetach<'local>(
     _env: JNIEnv<'local>,
     _class: JObject<'local>,
@@ -332,7 +332,7 @@ pub extern "system" fn Java_dev_dajiro_honeydew_aap_AapBridge_nativeDetach<'loca
 }
 
 /// `AapBridge.nativeAttached(): Int`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_dajiro_honeydew_aap_AapBridge_nativeAttached<'local>(
     _env: JNIEnv<'local>,
     _class: JObject<'local>,
