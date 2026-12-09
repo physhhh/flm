@@ -146,10 +146,30 @@ fn sections() -> Vec<(Option<&'static str>, Vec<Entry>)> {
         Some("LEMON STUDIO"),
         lemon.into_iter().map(Entry::Plugin).collect(),
     );
-    (SECTIONS.iter())
+    #[cfg(target_os = "android")]
+    let aap = {
+        // AAP plugins live in other apps: the list is the device's, not the song's (`crate::plugins::aap_host`).
+        let entries: Vec<Entry> = (crate::plugins::aap_host::available())
+            .into_iter()
+            .map(|plugin| {
+                Entry::Plugin(PluginEntry {
+                    uid: plugin.uid,
+                    name: crate::song::plugin::intern(&format!("{} (AAP)", plugin.name)),
+                    instrument: plugin.instrument,
+                })
+            })
+            .collect();
+        (Some("AAP"), entries)
+    };
+    #[cfg(target_os = "android")]
+    let extra = [lemon, aap];
+    #[cfg(not(target_os = "android"))]
+    let extra = [lemon];
+    let mut sections: Vec<(Option<&'static str>, Vec<Entry>)> = (SECTIONS.iter())
         .map(|&(header, entries)| (header, entries.to_vec()))
-        .chain([lemon])
-        .collect()
+        .collect();
+    sections.extend(extra);
+    sections
 }
 
 /// The Modules sections, in order. The first group has no header. Ids by display name; where a name is shared
@@ -374,6 +394,16 @@ pub fn add_plugin(
         InsertAt::Below(id) => (rack.index_of(id).map_or(end, |i| i + 1), None),
         InsertAt::Replace(id) => (rack.index_of(id).unwrap_or(end), Some(id)),
     };
+    // An AAP plugin is not a library file: it runs in another app's service, so it starts through
+    // `crate::plugins::aap_host` instead of the desktop host's loader.
+    #[cfg(target_os = "android")]
+    if crate::plugins::aap_host::is_aap(uid) {
+        let added = crate::plugins::aap_host::add(rack, channel_id, uid, index)?;
+        if let Some(id) = replaced {
+            rack.remove(id);
+        }
+        return Ok(added);
+    }
     let added = crate::plugins::add(rack, channel_id, uid, index)?;
     if let Some(id) = replaced {
         rack.remove(id);
