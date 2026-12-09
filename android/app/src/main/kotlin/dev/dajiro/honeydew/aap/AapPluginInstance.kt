@@ -61,6 +61,10 @@ class AapPluginInstance(
     }
 
     @Volatile
+    /** Its `unique-id`: what a module stores in the song, since the handle does not survive a save. */
+    val pluginId: String get() = plugin.pluginId
+
+    @Volatile
     private var service: AudioPluginInterface? = null
     private var instanceId = -1
     private val inputs = mutableListOf<Port>()
