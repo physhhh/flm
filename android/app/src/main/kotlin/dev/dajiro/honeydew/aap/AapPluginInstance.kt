@@ -60,7 +60,6 @@ class AapPluginInstance(
         val buffer: ByteBuffer = ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder())
     }
 
-    @Volatile
     /** Its `unique-id`: what a module stores in the song, since the handle does not survive a save. */
     val pluginId: String get() = plugin.pluginId
 
