@@ -101,6 +101,9 @@ pub fn detach(handle: i64) {
 /// Runs on the caller's thread (the UI thread), never on the audio path: it binds a service and waits for it.
 /// Returns the handle, or 0 when the plugin is not installed or could not start.
 pub fn open(plugin_id: &str, sample_rate: i32, block_size: i32) -> i64 {
+    if !ensure_ready() {
+        return 0;
+    }
     let (Some(vm), Some(context)) = (VM.get(), CONTEXT.get()) else {
         return 0;
     };
@@ -144,13 +147,17 @@ pub fn close(handle: i64) {
     let _ = env.call_static_method(class, "close", "(J)V", &[JValue::Long(handle)]);
 }
 
-/// Initializes the Kotlin side once the Activity exists: `AapBridge.init(context)` remembers the app context
-/// and calls back into `nativeInit`.
+/// Initializes the Kotlin side on first use: `AapBridge.init(context)` remembers the app context and calls
+/// back into `nativeInit`, which stores it here.
 ///
-/// Called from `android_main` right after the Activity is stored. A failure only means AAP is unavailable; the
-/// rest of the app runs as before.
-pub fn install() {
-    let result = crate::android::with_activity(|env, activity| {
+/// This used to run from `android_main` right after the Activity was stored, but the Activity's JNI handles are
+/// not ready that early and the failure is silent (the app keeps running with no plugins). Doing it on the first
+/// call gives the Activity time to exist, and every entry point pays nothing once `CONTEXT` is set.
+fn ensure_ready() -> bool {
+    if CONTEXT.get().is_some() {
+        return true;
+    }
+    let _ = crate::android::with_activity(|env, activity| {
         let class = env.find_class("dev/dajiro/honeydew/aap/AapBridge")?;
         env.call_static_method(
             class,
@@ -160,10 +167,12 @@ pub fn install() {
         )?;
         Ok(())
     });
-    if result.is_err() {
-        // The library is in the APK, so this is a missing class or a Kotlin exception; AAP stays off.
-        eprintln!("AAP: init failed, plugins are unavailable");
-    }
+    CONTEXT.get().is_some()
+}
+
+/// The same as [`ensure_ready`], for the caller that only wants to know.
+pub fn install() -> bool {
+    ensure_ready()
 }
 
 /// Stops the plugin with this `unique-id`, when a module of it is removed.
@@ -171,6 +180,9 @@ pub fn install() {
 /// The module keeps the id, not the handle (a song is saved and reloaded), so the handle is looked up on the other
 /// side: `AapRegistry.closeByPluginId`.
 pub fn close_by_plugin_id(plugin_id: &str) {
+    if !ensure_ready() {
+        return;
+    }
     let (Some(vm), Some(_)) = (VM.get(), CONTEXT.get()) else {
         return;
     };
@@ -195,6 +207,9 @@ pub fn close_by_plugin_id(plugin_id: &str) {
 ///
 /// Returns the ids only; names and parameter lists are the UI's business, and it can ask again.
 pub fn installed_ids() -> Vec<String> {
+    if !ensure_ready() {
+        return Vec::new();
+    }
     let (Some(vm), Some(_)) = (VM.get(), CONTEXT.get()) else {
         return Vec::new();
     };
