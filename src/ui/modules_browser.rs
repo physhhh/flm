@@ -154,7 +154,11 @@ fn sections() -> Vec<(Option<&'static str>, Vec<Entry>)> {
             .map(|plugin| {
                 Entry::Plugin(PluginEntry {
                     uid: plugin.uid,
-                    name: crate::song::plugin::intern(&format!("{} (AAP)", plugin.name)),
+                    name: if crate::plugins::aap_host::is_status(plugin.uid) {
+                        plugin.name
+                    } else {
+                        crate::song::plugin::intern(&format!("{} (AAP)", plugin.name))
+                    },
                     instrument: plugin.instrument,
                 })
             })
