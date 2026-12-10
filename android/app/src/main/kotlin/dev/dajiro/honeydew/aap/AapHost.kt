@@ -192,61 +192,76 @@ class AapHost(private val context: Context) {
         }
         val parser = res.getXml(id)
         val out = mutableListOf<AapPluginInfo>()
-        // The parameter group a `<parameter>` belongs to; AAP's groups nest, but the host shows a flat list.
         var params = mutableListOf<AapParam>()
+        var firstTag: String? = null
+        // Attributes of the plugin being read; a plugin ends when the next one starts, so no END_TAG matching is
+        // needed (the metadata's element names carry a default namespace and are not reliable to match on).
+        var pending: MutableMap<String, String>? = null
+
+        fun flush() {
+            val attrs = pending ?: return
+            pending = null
+            val pluginId = attrs["unique-id"] ?: return
+            out += AapPluginInfo(
+                pluginId = pluginId,
+                name = attrs["name"] ?: pluginId,
+                developer = attrs["developer"] ?: "",
+                version = attrs["version"] ?: "",
+                category = attrs["category"] ?: "Effect",
+                parameters = params.toList(),
+                packageName = packageName,
+                service = ComponentName(packageName, SERVICE_CLASS),
+            )
+        }
+
         var event = parser.eventType
-        var current: MutableMap<String, String>? = null
         while (event != XmlPullParser.END_DOCUMENT) {
-            when (event) {
-                XmlPullParser.START_TAG -> when (parser.name) {
-                    "plugin" -> {
-                        current = mutableMapOf()
-                        params = mutableListOf()
-                    }
-                    "parameter" -> {
-                        val p = readParameter(parser)
-                        if (p != null) params += p
-                    }
-                }
-                XmlPullParser.END_TAG -> if (parser.name == "plugin") {
-                    val attrs = current
-                    if (attrs != null) {
-                        val pluginId = attrs["unique-id"] ?: ""
-                        if (pluginId.isNotEmpty()) {
-                            out += AapPluginInfo(
-                                pluginId = pluginId,
-                                name = attrs["name"] ?: pluginId,
-                                developer = attrs["developer"] ?: "",
-                                version = attrs["version"] ?: "",
-                                category = attrs["category"] ?: "Effect",
-                                parameters = params.toList(),
-                                packageName = packageName,
-                                service = ComponentName(packageName, SERVICE_CLASS),
-                            )
-                        }
-                    }
-                    current = null
+            if (event == XmlPullParser.START_TAG) {
+                if (firstTag == null) firstTag = parser.name
+                if (attribute(parser, "unique-id") != null) {
+                    flush()
+                    pending = mutableMapOf()
+                    for (key in ATTRIBUTES) attribute(parser, key)?.let { pending?.put(key, it) }
+                    params = mutableListOf()
+                } else if (pending != null && attribute(parser, "id") != null) {
+                    // A `<parameter>` inside the plugin being read.
+                    readParameter(parser)?.let { params += it }
                 }
             }
             event = parser.next()
         }
+        flush()
         parser.close()
+        if (out.isEmpty()) {
+            diag("$packageName: no <plugin> in its metadata (first tag: ${firstTag ?: "none"})")
+        }
         return out
+    }
+
+    /** The value of attribute `name`, matched by its local name so a namespace prefix does not hide it. */
+    private fun attribute(parser: XmlPullParser, name: String): String? {
+        for (i in 0 until parser.attributeCount) {
+            if (parser.getAttributeName(i) == name) return parser.getAttributeValue(i)
+        }
+        return null
     }
 
     /** One `<parameter>` element, or null when its id is unreadable (a malformed one is skipped). */
     private fun readParameter(parser: XmlPullParser): AapParam? {
-        val id = parser.getAttributeValue(null, "id")?.toIntOrNull() ?: return null
-        val name = parser.getAttributeValue(null, "name") ?: "Parameter $id"
-        val min = parser.getAttributeValue(null, "minimum")?.toFloatOrNull() ?: 0f
-        val max = parser.getAttributeValue(null, "maximum")?.toFloatOrNull() ?: 1f
-        val default = parser.getAttributeValue(null, "default")?.toFloatOrNull() ?: min
-        val integer = parser.getAttributeValue(null, "type")?.equals("integer", ignoreCase = true) == true
+        val id = attribute(parser, "id")?.toIntOrNull() ?: return null
+        val name = attribute(parser, "name") ?: "Parameter $id"
+        val min = attribute(parser, "minimum")?.toFloatOrNull() ?: 0f
+        val max = attribute(parser, "maximum")?.toFloatOrNull() ?: 1f
+        val default = attribute(parser, "default")?.toFloatOrNull() ?: min
+        val integer = attribute(parser, "type")?.equals("integer", ignoreCase = true) == true
         return AapParam(id, name, default, min, max, integer)
     }
 
     companion object {
         private const val TAG = "HoneydewAap"
+
+        /// The attributes a `<plugin>` carries that the host uses.
+        private val ATTRIBUTES = listOf("unique-id", "name", "developer", "version", "category")
 
         /** The intent filter an AAP service declares (AAP v4). */
         const val ACTION_AAP_SERVICE = "org.androidaudioplugin.AudioPluginService.V4"
