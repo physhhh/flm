@@ -222,17 +222,21 @@ class AapPluginInstance(
         }
         // The audio ports, then one MIDI port (not audio, so its block is a single small page).
         var index = 0
+        // Each port's block also carries the plugin's control (event) buffer: aap-core's own host passes
+        // DEFAULT_CONTROL_BUFFER_SIZE alongside the frame count, and `endPrepare` refuses a block that is exactly
+        // the audio size. Size is generous rather than exact; the plugin only maps what it needs.
+        val bytesPerPort = blockSize * BYTES_PER_FLOAT + CONTROL_BYTES
         for (i in 0 until inputPorts) {
-            val p = allocate(blockSize * BYTES_PER_FLOAT)
+            val p = allocate(bytesPerPort)
             inputs += p
             attach(svc, index++, p)
         }
         for (i in 0 until outputPorts) {
-            val p = allocate(blockSize * BYTES_PER_FLOAT)
+            val p = allocate(bytesPerPort)
             outputs += p
             attach(svc, index++, p)
         }
-        val m = allocate(MIDI_BYTES)
+        val m = allocate(CONTROL_BYTES)
         midi = m
         attach(svc, index, m)
         try {
