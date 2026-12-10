@@ -14,7 +14,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.os.IBinder
-import android.os.MemoryFile
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import org.androidaudioplugin.AudioPluginExtensionCallback
@@ -51,14 +50,12 @@ class AapPluginInstance(
     private val outputPorts: Int = 2,
 ) {
     /**
-     * One audio port's shared memory: a `MemoryFile` (ashmem) of `frameCount` floats, the staging array its
-     * contents are copied through, and the descriptor handed to the plugin.
+     * One audio port's shared memory: `frameCount` floats of NDK-allocated ashmem, the descriptor handed to the
+     * plugin, and a direct buffer over the same pages (so no copy happens per block).
      */
     private class Port(
-        val memory: MemoryFile,
-        val bytes: ByteArray,
-        val buffer: ByteBuffer,
         val descriptor: ParcelFileDescriptor,
+        val buffer: ByteBuffer,
     )
 
     /** Its `unique-id`: what a module stores in the song, since the handle does not survive a save. */
@@ -254,21 +251,13 @@ class AapPluginInstance(
         active = true
     }
 
-    /**
-     * A port's shared memory of `size` bytes.
-     *
-     * `MemoryFile` is the only ashmem wrapper whose descriptor a host can reach: `SharedMemory` has no
-     * `getFileDescriptor()` at all (the reflection that assumed one threw NoSuchMethodException), while
-     * `MemoryFile.getFileDescriptor()` exists as a hidden method. The contents are copied through `bytes`, since
-     * `MemoryFile` exposes no mapping.
-     */
+    /** A port's shared memory of `size` bytes, created and mapped by `AapSharedMemory`. */
     private fun allocate(size: Int): Port {
-        val memory = MemoryFile(null, size)
-        val bytes = ByteArray(size)
-        val method = MemoryFile::class.java.getDeclaredMethod("getFileDescriptor")
-        method.isAccessible = true
-        val fd = ParcelFileDescriptor.dup(method.invoke(memory) as java.io.FileDescriptor)
-        return Port(memory, bytes, ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder()), fd)
+        val fd = AapSharedMemory.nativeCreate(size)
+        if (fd < 0) throw AapException("cannot create a ${size}B shared block")
+        val buffer = AapSharedMemory.nativeMap(fd, size)
+            ?: throw AapException("cannot map a ${size}B shared block")
+        return Port(ParcelFileDescriptor.adoptFd(fd), buffer.order(ByteOrder.nativeOrder()))
     }
 
     /**
@@ -311,24 +300,14 @@ class AapPluginInstance(
                 else -> null
             } ?: continue
             for (i in 0 until n) port.buffer.putFloat(values[i])
-            try {
-                port.memory.writeBytes(port.bytes, 0, 0, n * BYTES_PER_FLOAT)
-            } catch (e: Exception) {
-                Log.w(TAG, "writing input port $slot failed: $e")
-                return false
-            }
+
         }
 
         return try {
             svc.process(instanceId, n, PROCESS_TIMEOUT_NS)
             // Output: de-interleave.
             for ((slot, port) in outputs.withIndex()) {
-                try {
-                    port.memory.readBytes(port.bytes, 0, 0, n * BYTES_PER_FLOAT)
-                } catch (e: Exception) {
-                    Log.w(TAG, "reading output port $slot failed: $e")
-                    return false
-                }
+
                 port.buffer.clear()
                 val target = when (slot) {
                     0 -> outLeft
@@ -363,7 +342,6 @@ class AapPluginInstance(
         active = false
         instanceId = -1
         for (port in inputs + outputs + listOfNotNull(midi)) {
-            runCatching { port.memory.close() }
             runCatching { port.descriptor.close() }
         }
         inputs.clear()
