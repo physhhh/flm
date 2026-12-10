@@ -368,6 +368,8 @@ class AapPluginInstance(
         private const val CHANNELS = 2
         private const val FLOATS_PER_SAMPLE = 1
         private const val BYTES_PER_FLOAT = 4
+        /** Room for a port's control (event) buffer on top of its audio frames. */
+        private const val CONTROL_BYTES = 4096
         /** One frame across both channels: what one interleaved stereo sample takes. */
         private const val FRAME_BYTES = CHANNELS * BYTES_PER_FLOAT
 
