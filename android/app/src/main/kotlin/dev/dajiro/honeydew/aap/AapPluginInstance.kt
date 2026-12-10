@@ -63,6 +63,15 @@ class AapPluginInstance(
     /** Its `unique-id`: what a module stores in the song, since the handle does not survive a save. */
     val pluginId: String get() = plugin.pluginId
 
+    /** See `AapRegistry.trace`: the file is the only diary a native crash leaves. */
+    private fun trace(message: String) {
+        try {
+            java.io.File("/sdcard/Download/DSH-Go/aap-debug.log")
+                .appendText("${System.currentTimeMillis()} [instance] $message\n")
+        } catch (_: Throwable) {
+        }
+    }
+
     @Volatile
     private var service: AudioPluginInterface? = null
     private var instanceId = -1
@@ -96,6 +105,7 @@ class AapPluginInstance(
      * sound before its service answers.
      */
     fun connect(timeoutMs: Long = 2000) {
+        trace("connect(${plugin.pluginId}) bind ${plugin.service.flattenToShortString()}")
         val intent = Intent(AapHost.ACTION_AAP_SERVICE).setComponent(plugin.service)
         if (!context.bindService(intent, connection, Context.BIND_AUTO_CREATE)) {
             throw AapException("bindService refused for ${plugin.packageName}")
@@ -127,6 +137,7 @@ class AapPluginInstance(
      * port; the order is the plugin's own, so the caller must pass it from the metadata.
      */
     fun activate(portCount: Int = inputPorts + outputPorts + 1) {
+        trace("activate: ports=$portCount block=$blockSize rate=$sampleRate")
         val svc = service ?: throw AapException("not connected")
         try {
             svc.prepare(instanceId, blockSize, portCount)
