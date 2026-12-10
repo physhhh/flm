@@ -51,17 +51,12 @@ class AapPluginInstance(
     private val outputPorts: Int = 2,
 ) {
     /**
-     * One audio port's shared memory.
-     *
-     * `SharedMemory` (API 27) is what the plugin expects: it hands over a real `ParcelFileDescriptor` and maps the
-     * same pages here, so the buffer *is* the shared memory and no copy happens per block. `MemoryFile` and its
-     * hidden `getFileDescriptor` are the API 26 fallback — the reflection there is why the plugin first answered
-     * "failed to allocate shared memory": it got a descriptor it could not map.
+     * One audio port's shared memory: a `MemoryFile` (ashmem) of `frameCount` floats, the staging array its
+     * contents are copied through, and the descriptor handed to the plugin.
      */
     private class Port(
-        val shared: SharedMemory?,
-        val memory: MemoryFile?,
-        val bytes: ByteArray?,
+        val memory: MemoryFile,
+        val bytes: ByteArray,
         val buffer: ByteBuffer,
         val descriptor: ParcelFileDescriptor,
     )
@@ -263,9 +258,9 @@ class AapPluginInstance(
      * A port's shared memory of `size` bytes.
      *
      * `MemoryFile` is the only ashmem wrapper whose descriptor a host can reach: `SharedMemory` has no
-     * `getFileDescriptor()` at all (the reflection that assumed one threw NoSuchMethodException), and
-     * `MemoryFile.getFileDescriptor()` does exist as a hidden method. The contents are copied through `bytes`
-     * because `MemoryFile` exposes no mapping.
+     * `getFileDescriptor()` at all (the reflection that assumed one threw NoSuchMethodException), while
+     * `MemoryFile.getFileDescriptor()` exists as a hidden method. The contents are copied through `bytes`, since
+     * `MemoryFile` exposes no mapping.
      */
     private fun allocate(size: Int): Port {
         val memory = MemoryFile(null, size)
@@ -273,7 +268,7 @@ class AapPluginInstance(
         val method = MemoryFile::class.java.getDeclaredMethod("getFileDescriptor")
         method.isAccessible = true
         val fd = ParcelFileDescriptor.dup(method.invoke(memory) as java.io.FileDescriptor)
-        return Port(null, memory, bytes, ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder()), fd)
+        return Port(memory, bytes, ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder()), fd)
     }
 
     /**
@@ -316,9 +311,8 @@ class AapPluginInstance(
                 else -> null
             } ?: continue
             for (i in 0 until n) port.buffer.putFloat(values[i])
-            val staging = port.bytes ?: continue
             try {
-                port.memory?.writeBytes(staging, 0, 0, n * BYTES_PER_FLOAT)
+                port.memory.writeBytes(port.bytes, 0, 0, n * BYTES_PER_FLOAT)
             } catch (e: Exception) {
                 Log.w(TAG, "writing input port $slot failed: $e")
                 return false
@@ -329,14 +323,11 @@ class AapPluginInstance(
             svc.process(instanceId, n, PROCESS_TIMEOUT_NS)
             // Output: de-interleave.
             for ((slot, port) in outputs.withIndex()) {
-                val staging = port.bytes
-                if (staging != null) {
-                    try {
-                        port.memory?.readBytes(staging, 0, 0, n * BYTES_PER_FLOAT)
-                    } catch (e: Exception) {
-                        Log.w(TAG, "reading output port $slot failed: $e")
-                        return false
-                    }
+                try {
+                    port.memory.readBytes(port.bytes, 0, 0, n * BYTES_PER_FLOAT)
+                } catch (e: Exception) {
+                    Log.w(TAG, "reading output port $slot failed: $e")
+                    return false
                 }
                 port.buffer.clear()
                 val target = when (slot) {
@@ -372,8 +363,7 @@ class AapPluginInstance(
         active = false
         instanceId = -1
         for (port in inputs + outputs + listOfNotNull(midi)) {
-            runCatching { port.shared?.close() }
-            runCatching { port.memory?.close() }
+            runCatching { port.memory.close() }
             runCatching { port.descriptor.close() }
         }
         inputs.clear()
