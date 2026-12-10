@@ -17,7 +17,9 @@ import android.os.IBinder
 import android.os.MemoryFile
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import org.androidaudioplugin.AudioPluginExtensionCallback
 import org.androidaudioplugin.AudioPluginInterface
+import org.androidaudioplugin.AudioPluginInterfaceCallback
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -83,6 +85,23 @@ class AapPluginInstance(
     @Volatile
     private var active = false
 
+    /** The service's side channel: it asks the host to run a block, and (in future) answers extensions. */
+    private val pluginCallback = object : AudioPluginInterfaceCallback.Stub() {
+        override fun hostExtension(
+            instanceId: Int,
+            uri: String?,
+            opcode: Int,
+            requestId: Int,
+            callback: AudioPluginExtensionCallback?,
+        ) {
+            trace("  hostExtension($uri, $opcode) ignored")
+        }
+
+        override fun requestProcess(instanceId: Int) {
+            // The audio thread already runs a block every callback; nothing to do.
+        }
+    }
+
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             trace("  onServiceConnected binder=${binder != null}")
@@ -142,6 +161,12 @@ class AapPluginInstance(
             }
         }
         val svc = service ?: throw AapException("no service for ${plugin.packageName}")
+        try {
+            svc.setCallback(pluginCallback)
+            trace("  setCallback ok")
+        } catch (e: Exception) {
+            trace("  setCallback threw: ${e.javaClass.simpleName}: ${e.message}")
+        }
         trace("  connected, beginCreate(${plugin.pluginId})")
         instanceId = try {
             svc.beginCreate(plugin.pluginId)
