@@ -464,3 +464,74 @@ pub extern "system" fn Java_dev_dajiro_honeydew_aap_AapBridge_nativeAttached<'lo
 ) -> jint {
     attached_count() as jint
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Shared memory for the audio ports.
+//
+// Java cannot produce a descriptor a plugin will map. `SharedMemory` has no `getFileDescriptor()` at all, and
+// `MemoryFile`'s hidden one yields a block the plugin answers with "failed to allocate shared memory". aap-core
+// itself uses the NDK's `ASharedMemory_create`, so the block is created and mapped here: Kotlin only receives the
+// descriptor (to hand to binder) and a direct ByteBuffer (to read and write the same pages).
+// ---------------------------------------------------------------------------------------------------------------
+
+#[link(name = "android")]
+unsafe extern "C" {
+    fn ASharedMemory_create(name: *const std::ffi::c_char, size: usize) -> i32;
+    fn ASharedMemory_setProt(fd: i32, prot: i32) -> i32;
+}
+
+const PROT_READ: i32 = 1;
+const PROT_WRITE: i32 = 2;
+
+/// Creates an anonymous shared memory block of `size` bytes; returns its descriptor, or -1.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_dajiro_honeydew_aap_AapSharedMemory_nativeCreate(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    size: jni::sys::jint,
+) -> jni::sys::jint {
+    if size <= 0 {
+        return -1;
+    }
+    // SAFETY: an anonymous block, so no name is needed; the returned fd is owned by the caller.
+    let fd = unsafe { ASharedMemory_create(std::ptr::null(), size as usize) };
+    if fd >= 0 {
+        // SAFETY: `fd` was just created and is valid.
+        unsafe {
+            ASharedMemory_setProt(fd, PROT_READ | PROT_WRITE);
+        }
+    }
+    fd
+}
+
+/// Maps a block as writable shared memory and wraps it in a direct ByteBuffer; null on failure.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_dajiro_honeydew_aap_AapSharedMemory_nativeMap<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JClass<'local>,
+    fd: jni::sys::jint,
+    size: jni::sys::jint,
+) -> jni::sys::jobject {
+    if fd < 0 || size <= 0 {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `fd` and `size` describe the block created by nativeCreate; MAP_SHARED is what makes the plugin's
+    // writes visible here and ours visible to it.
+    let address = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if address == libc::MAP_FAILED {
+        return std::ptr::null_mut();
+    }
+    match env.new_direct_byte_buffer(address as *mut u8, size as usize) {
+        Ok(buffer) => buffer.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
