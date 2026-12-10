@@ -27,17 +27,57 @@ static INSTANCES: OnceLock<Mutex<BTreeMap<i64, GlobalRef>>> = OnceLock::new();
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 /// The JVM, for attaching the audio thread; set on the first attach.
 static VM: OnceLock<JavaVM> = OnceLock::new();
+/// Why the bridge last failed to start, for the module browser to show. Empty once it works.
+static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
+
+/// Remembers why the bridge failed, so the UI can say more than "it did not start".
+fn note(message: impl Into<String>) {
+    if let Ok(mut slot) = LAST_ERROR.lock() {
+        *slot = message.into();
+    }
+}
+
+/// The last failure's message, or "" when nothing failed.
+pub fn last_error() -> String {
+    LAST_ERROR.lock().map(|m| m.clone()).unwrap_or_default()
+}
+
+/// `name` through the class loader of `context`, not through JNI's `FindClass`.
+///
+/// `FindClass` on a thread the VM did not start (every `native-activity` thread) searches the system class
+/// loader, which never sees the app's own classes. The Activity's loader does, and it is the documented way.
+fn app_class<'local>(
+    env: &mut JNIEnv<'local>,
+    context: &JObject<'_>,
+    name: &str,
+) -> Result<jni::objects::JClass<'local>, jni::errors::Error> {
+    let context_class = env.get_object_class(context)?;
+    let loader = env
+        .call_method(context_class, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+        .l()?;
+    let jname = env.new_string(name)?;
+    env.call_method(
+        loader,
+        "loadClass",
+        "(Ljava/lang/String;)Ljava/lang/Class;",
+        &[JValue::Object(&jname.into())],
+    )?
+    .l()
+    .map(|c| jni::objects::JClass::from(c))
+}
 /// The app context, for the open/close direction.
 static CONTEXT: OnceLock<GlobalRef> = OnceLock::new();
 
 /// Kotlin's class and the method the audio thread calls on it.
 const CLASS: &str = "dev/dajiro/honeydew/aap/AapPluginInstance";
+/// The Kotlin bridge object, loaded through the Activity's class loader ([`app_class`]).
+const BRIDGE: &str = "dev.dajiro.honeydew.aap.AapBridge";
 const METHOD: &str = "process";
 /// `boolean process(float[], float[], float[], float[], int)`.
 const SIGNATURE: &str = "([F[F[F[FI)Z";
 
 /// `AapRegistry`, for the main-thread direction.
-const REGISTRY: &str = "dev/dajiro/honeydew/aap/AapRegistry";
+const REGISTRY: &str = "dev.dajiro.honeydew.aap.AapRegistry";
 
 fn instances() -> &'static Mutex<BTreeMap<i64, GlobalRef>> {
     INSTANCES.get_or_init(|| Mutex::new(BTreeMap::new()))
@@ -110,7 +150,7 @@ pub fn open(plugin_id: &str, sample_rate: i32, block_size: i32) -> i64 {
     let Ok(mut env) = vm.attach_current_thread_permanently() else {
         return 0;
     };
-    let Ok(class) = env.find_class(REGISTRY) else {
+    let Ok(class) = app_class(&mut env, context.as_obj(), REGISTRY) else {
         return 0;
     };
     let Ok(id) = env.new_string(plugin_id) else {
@@ -135,13 +175,13 @@ pub fn open(plugin_id: &str, sample_rate: i32, block_size: i32) -> i64 {
 
 /// Stops a plugin: out of the audio thread, then deactivate/destroy/unbind. Runs on the caller's thread.
 pub fn close(handle: i64) {
-    let (Some(vm), Some(_)) = (VM.get(), CONTEXT.get()) else {
+    let (Some(vm), Some(context)) = (VM.get(), CONTEXT.get()) else {
         return;
     };
     let Ok(mut env) = vm.attach_current_thread_permanently() else {
         return;
     };
-    let Ok(class) = env.find_class(REGISTRY) else {
+    let Ok(class) = app_class(&mut env, context.as_obj(), REGISTRY) else {
         return;
     };
     let _ = env.call_static_method(class, "close", "(J)V", &[JValue::Long(handle)]);
@@ -157,8 +197,8 @@ fn ensure_ready() -> bool {
     if CONTEXT.get().is_some() {
         return true;
     }
-    let _ = crate::android::with_activity(|env, activity| {
-        let class = env.find_class("dev/dajiro/honeydew/aap/AapBridge")?;
+    let result = crate::android::with_activity(|env, activity| {
+        let class = app_class(env, activity, BRIDGE)?;
         env.call_static_method(
             class,
             "init",
@@ -167,6 +207,15 @@ fn ensure_ready() -> bool {
         )?;
         Ok(())
     });
+    if let Err(error) = result {
+        note(format!("bridge init: {error}"));
+        return false;
+    }
+    if CONTEXT.get().is_none() {
+        // The call went through, so `AapBridge.init` ran but did not get as far as `nativeInit`: on the Kotlin
+        // side that is either `System.loadLibrary` failing or the registry refusing the context.
+        note("AapBridge.init ran but nativeInit never did");
+    }
     CONTEXT.get().is_some()
 }
 
@@ -183,13 +232,13 @@ pub fn close_by_plugin_id(plugin_id: &str) {
     if !ensure_ready() {
         return;
     }
-    let (Some(vm), Some(_)) = (VM.get(), CONTEXT.get()) else {
+    let (Some(vm), Some(context)) = (VM.get(), CONTEXT.get()) else {
         return;
     };
     let Ok(mut env) = vm.attach_current_thread_permanently() else {
         return;
     };
-    let Ok(class) = env.find_class(REGISTRY) else {
+    let Ok(class) = app_class(&mut env, context.as_obj(), REGISTRY) else {
         return;
     };
     let Ok(id) = env.new_string(plugin_id) else {
@@ -210,13 +259,13 @@ pub fn installed_ids() -> Vec<String> {
     if !ensure_ready() {
         return Vec::new();
     }
-    let (Some(vm), Some(_)) = (VM.get(), CONTEXT.get()) else {
+    let (Some(vm), Some(context)) = (VM.get(), CONTEXT.get()) else {
         return Vec::new();
     };
     let Ok(mut env) = vm.attach_current_thread_permanently() else {
         return Vec::new();
     };
-    let Ok(class) = env.find_class(REGISTRY) else {
+    let Ok(class) = app_class(&mut env, context.as_obj(), REGISTRY) else {
         return Vec::new();
     };
     let Ok(list) = env.call_static_method(class, "installedPlugins", "()Ljava/util/List;", &[]) else {
