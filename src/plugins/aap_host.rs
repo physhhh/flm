@@ -55,6 +55,14 @@ pub fn available() -> Vec<Available> {
             instrument: false,
         }];
     }
+    // A `#` id is the host telling us why it found nothing (`AapRegistry.installedPlugins`).
+    if let Some(explain) = ids.iter().find_map(|id| id.strip_prefix("#diag:")) {
+        return vec![Available {
+            uid: STATUS_NONE,
+            name: crate::song::plugin::intern(&format!("AAP: {explain}")),
+            instrument: false,
+        }];
+    }
     (ids)
         .into_iter()
         .map(|plugin_id| {
