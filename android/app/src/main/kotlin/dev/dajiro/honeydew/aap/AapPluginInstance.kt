@@ -266,7 +266,12 @@ class AapPluginInstance(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             val shared = SharedMemory.create("honeydew-aap", size)
             val buffer = shared.mapReadWrite() ?: throw AapException("cannot map a ${size}B shared block")
-            return Port(shared, null, null, buffer.order(ByteOrder.nativeOrder()), shared.fileDescriptor)
+            // `SharedMemory.getFileDescriptor()` is @UnsupportedAppUsage: present, not in the SDK stubs. Reflecting
+            // it is the documented-enough way hosts hand an ashmem block to a plugin over binder.
+            val getter = SharedMemory::class.java.getDeclaredMethod("getFileDescriptor")
+            getter.isAccessible = true
+            val descriptor = getter.invoke(shared) as ParcelFileDescriptor
+            return Port(shared, null, null, buffer.order(ByteOrder.nativeOrder()), descriptor)
         }
         val memory = MemoryFile(null, size)
         val bytes = ByteArray(size)
