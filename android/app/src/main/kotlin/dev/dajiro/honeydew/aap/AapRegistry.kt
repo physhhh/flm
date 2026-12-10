@@ -33,6 +33,7 @@ object AapRegistry {
      *
      * Returns the handle, or 0 when the plugin is gone or could not start.
      */
+    @JvmStatic
     fun openByPluginId(pluginId: String, sampleRate: Int, blockSize: Int): Long {
         val context = appContext ?: run {
             Log.w(TAG, "openByPluginId before init")
@@ -56,6 +57,7 @@ object AapRegistry {
     }
 
     /** Every installed plugin, for the module browser. */
+    @JvmStatic
     fun installedPlugins(): List<AapPluginInfo> {
         val context = appContext ?: return emptyList()
         return AapHost(context).plugins()
@@ -94,6 +96,7 @@ object AapRegistry {
 
     /** Closes a plugin: out of the audio thread first, then deactivate/destroy/unbind. */
     @Synchronized
+    @JvmStatic
     fun close(handle: Long) {
         val instance = byHandle.remove(handle) ?: return
         AapBridge.detach(handle)
@@ -102,6 +105,7 @@ object AapRegistry {
 
     /** Closes the plugin with this `unique-id`: a module stores the id, not the handle. */
     @Synchronized
+    @JvmStatic
     fun closeByPluginId(pluginId: String) {
         val handle = byHandle.entries.firstOrNull { it.value.pluginId == pluginId }?.key ?: return
         close(handle)
