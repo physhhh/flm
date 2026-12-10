@@ -81,6 +81,15 @@ private data class AapPackage(
 class AapHost(private val context: Context) {
     private var scanned: List<AapPackage>? = null
 
+    /** Why the last scan found nothing, for the module browser to show instead of an empty list. */
+    var diagnostic: String = ""
+        private set
+
+    private fun diag(message: String) {
+        diagnostic = if (diagnostic.isEmpty()) message else "$diagnostic; $message"
+        Log.w(TAG, message)
+    }
+
     /** Every plugin installed, in package order. A failed package is skipped, not fatal. */
     fun plugins(): List<AapPluginInfo> {
         scanned?.let { return it.flatMap { p -> p.plugins } }
@@ -93,13 +102,29 @@ class AapHost(private val context: Context) {
             Log.w(TAG, "queryIntentServices failed: $e")
             emptyList()
         }
+        if (services.isEmpty()) {
+            diag("no service matched $ACTION_AAP_SERVICE")
+        }
         for (info in services) {
             val serviceInfo = info.serviceInfo ?: continue
             val packageName = serviceInfo.packageName ?: continue
             val plugins = try {
-                readMetadata(pm, packageName, serviceInfo.metaData?.getString(KEY_PLUGINS))
+                val metaData = serviceInfo.metaData
+                if (metaData == null) {
+                    diag("$packageName: the service has no metadata")
+                    emptyList()
+                } else {
+                    // `android:resource` lands in the bundle as an int resource id; only `android:value` is a
+                    // string. AAP's own manifest uses `android:resource`, which `getString` reads as null.
+                    val resId = metaData.getInt(KEY_PLUGINS, 0)
+                    val resPath = if (resId == 0) metaData.getString(KEY_PLUGINS) else null
+                    if (resId == 0 && resPath == null) {
+                        diag("$packageName: no $KEY_PLUGINS in its metadata")
+                    }
+                    readMetadata(pm, packageName, resId, resPath)
+                }
             } catch (e: Exception) {
-                Log.w(TAG, "$packageName: metadata unreadable: $e")
+                diag("$packageName: metadata unreadable: ${e.message}")
                 emptyList()
             }
             if (plugins.isEmpty()) continue
@@ -136,16 +161,33 @@ class AapHost(private val context: Context) {
      * The attribute names are aap-core's: `unique-id`, not `id`; `developer`, not `manufacturer`. Reading the
      * wrong ones yields no plugins at all, silently.
      */
-    private fun readMetadata(pm: PackageManager, packageName: String, resource: String?): List<AapPluginInfo> {
-        if (resource.isNullOrEmpty()) return emptyList()
+    private fun readMetadata(
+        pm: PackageManager,
+        packageName: String,
+        resourceId: Int,
+        resourcePath: String?,
+    ): List<AapPluginInfo> {
         val res: Resources = try {
             pm.getResourcesForApplication(packageName)
         } catch (e: PackageManager.NameNotFoundException) {
+            diag("$packageName: not readable: ${e.message}")
             return emptyList()
         }
-        val id = res.getIdentifier(resource, null, packageName)
+        // `res/xml/aap_metadata.xml`, `@xml/aap_metadata` and the bare name all reach the same resource.
+        val id = when {
+            resourceId != 0 -> resourceId
+            resourcePath == null -> return emptyList()
+            else -> {
+                val bare = resourcePath.removePrefix("@xml/").substringBeforeLast('.')
+                val byPath = res.getIdentifier(resourcePath, null, packageName)
+                if (byPath != 0) byPath
+                else res.getIdentifier(resourcePath.removePrefix("@xml/"), null, packageName)
+                    .takeIf { it != 0 }
+                    ?: res.getIdentifier(bare, "xml", packageName)
+            }
+        }
         if (id == 0) {
-            Log.w(TAG, "$packageName: no resource $resource")
+            diag("$packageName: metadata resource $resourcePath not found")
             return emptyList()
         }
         val parser = res.getXml(id)
