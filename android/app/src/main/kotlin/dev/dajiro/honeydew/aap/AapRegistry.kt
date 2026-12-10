@@ -36,17 +36,31 @@ object AapRegistry {
      */
     @JvmStatic
     fun openByPluginId(pluginId: String, sampleRate: Int, blockSize: Int): Long {
-        val context = appContext ?: run {
-            Log.w(TAG, "openByPluginId before init")
-            return 0L
+        // Everything here crosses back into Rust through JNI: an exception escaping this method is not caught by
+        // anyone, and takes the process with it. `Throwable`, not `Exception`: an `UnsatisfiedLinkError` or an OOM
+        // is an `Error`.
+        return try {
+            val context = appContext ?: run {
+                lastError = "the bridge has no context"
+                return 0L
+            }
+            val plugin = AapHost(context).find(pluginId) ?: run {
+                lastError = "$pluginId is not installed"
+                return 0L
+            }
+            open(context, plugin, sampleRate, blockSize) ?: 0L
+        } catch (t: Throwable) {
+            lastError = "${t.javaClass.simpleName}: ${t.message}"
+            Log.w(TAG, "openByPluginId($pluginId) failed", t)
+            0L
         }
-        val host = AapHost(context)
-        val plugin = host.find(pluginId) ?: run {
-            Log.w(TAG, "no installed plugin $pluginId")
-            return 0L
-        }
-        return open(context, plugin, sampleRate, blockSize) ?: 0L
     }
+
+    /** Why the last open failed, for the host to show instead of a bare "did not start". */
+    @Volatile
+    @JvmStatic
+    var lastError: String = ""
+        private set
 
     /** Shows a plugin's parameter panel. Called from the UI thread, from a rack card or the module browser. */
     fun showEditor(pluginId: String) {
@@ -97,13 +111,15 @@ object AapRegistry {
         try {
             instance.connect()
             instance.activate()
-        } catch (e: Exception) {
-            Log.w(TAG, "cannot open ${plugin.pluginId}: $e")
+        } catch (t: Throwable) {
+            lastError = "connect: ${t.javaClass.simpleName}: ${t.message}"
+            Log.w(TAG, "cannot open ${plugin.pluginId}", t)
             runCatching { instance.close() }
             return null
         }
         val handle = nextHandle++
         if (!AapBridge.attach(handle, instance)) {
+            lastError = "the audio thread refused the instance"
             Log.w(TAG, "attached to the audio thread failed for ${plugin.pluginId}")
             runCatching { instance.close() }
             return null
