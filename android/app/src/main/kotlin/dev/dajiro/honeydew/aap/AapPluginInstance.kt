@@ -176,6 +176,15 @@ class AapPluginInstance(
         }
         trace("  beginCreate -> $instanceId")
         if (instanceId <= 0) throw AapException("beginCreate returned $instanceId")
+        // `endCreate` closes the create stage. Without it the service still believes the instance is being
+        // created and refuses `beginPrepare` with "unexpected state for prepare".
+        try {
+            svc.endCreate(instanceId)
+            trace("  endCreate ok")
+        } catch (e: Exception) {
+            trace("  endCreate threw: ${e.javaClass.simpleName}: ${e.message}")
+            throw AapException("endCreate failed: $e")
+        }
     }
 
     /**
