@@ -20,6 +20,16 @@ import android.util.Log
 object AapRegistry {
     private const val TAG = "HoneydewAap"
 
+    /** Writes a line to a file on the phone: the only way to see where a native-side crash happened. */
+    private fun trace(message: String) {
+        try {
+            java.io.File("/sdcard/Download/DSH-Go/aap-debug.log")
+                .appendText("${System.currentTimeMillis()} $message\n")
+        } catch (_: Throwable) {
+        }
+    }
+
+
     /** The activity's context, handed in once by `AapBridge.init`; discovery needs it, nothing else does. */
     @Volatile
     private var appContext: Context? = null
@@ -39,17 +49,25 @@ object AapRegistry {
         // Everything here crosses back into Rust through JNI: an exception escaping this method is not caught by
         // anyone, and takes the process with it. `Throwable`, not `Exception`: an `UnsatisfiedLinkError` or an OOM
         // is an `Error`.
+        trace("openByPluginId($pluginId, $sampleRate, $blockSize) begin")
         return try {
             val context = appContext ?: run {
+                trace("  no context")
                 lastError = "the bridge has no context"
                 return 0L
             }
+            trace("  context ok, scanning")
             val plugin = AapHost(context).find(pluginId) ?: run {
+                trace("  not installed")
                 lastError = "$pluginId is not installed"
                 return 0L
             }
-            open(context, plugin, sampleRate, blockSize) ?: 0L
+            trace("  found ${plugin.pluginId}, opening")
+            val handle = open(context, plugin, sampleRate, blockSize) ?: 0L
+            trace("  open returned $handle")
+            handle
         } catch (t: Throwable) {
+            trace("  threw ${t.javaClass.simpleName}: ${t.message}")
             lastError = "${t.javaClass.simpleName}: ${t.message}"
             Log.w(TAG, "openByPluginId($pluginId) failed", t)
             0L
