@@ -14,9 +14,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.os.IBinder
-import android.os.Build
 import android.os.MemoryFile
-import android.os.SharedMemory
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import org.androidaudioplugin.AudioPluginExtensionCallback
@@ -233,12 +231,12 @@ class AapPluginInstance(
         // The audio ports, then one MIDI port (not audio, so its block is a single small page).
         var index = 0
         for (i in 0 until inputPorts) {
-            val p = allocate(blockSize * FRAME_BYTES)
+            val p = allocate(blockSize * BYTES_PER_FLOAT)
             inputs += p
             attach(svc, index++, p)
         }
         for (i in 0 until outputPorts) {
-            val p = allocate(blockSize * FRAME_BYTES)
+            val p = allocate(blockSize * BYTES_PER_FLOAT)
             outputs += p
             attach(svc, index++, p)
         }
@@ -261,18 +259,15 @@ class AapPluginInstance(
         active = true
     }
 
-    /** A port's shared memory of `size` bytes: `SharedMemory` where the platform has it, `MemoryFile` otherwise. */
+    /**
+     * A port's shared memory of `size` bytes.
+     *
+     * `MemoryFile` is the only ashmem wrapper whose descriptor a host can reach: `SharedMemory` has no
+     * `getFileDescriptor()` at all (the reflection that assumed one threw NoSuchMethodException), and
+     * `MemoryFile.getFileDescriptor()` does exist as a hidden method. The contents are copied through `bytes`
+     * because `MemoryFile` exposes no mapping.
+     */
     private fun allocate(size: Int): Port {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            val shared = SharedMemory.create("honeydew-aap", size)
-            val buffer = shared.mapReadWrite() ?: throw AapException("cannot map a ${size}B shared block")
-            // `SharedMemory.getFileDescriptor()` is @UnsupportedAppUsage: present, not in the SDK stubs. Reflecting
-            // it is the documented-enough way hosts hand an ashmem block to a plugin over binder.
-            val getter = SharedMemory::class.java.getDeclaredMethod("getFileDescriptor")
-            getter.isAccessible = true
-            val descriptor = getter.invoke(shared) as ParcelFileDescriptor
-            return Port(shared, null, null, buffer.order(ByteOrder.nativeOrder()), descriptor)
-        }
         val memory = MemoryFile(null, size)
         val bytes = ByteArray(size)
         val method = MemoryFile::class.java.getDeclaredMethod("getFileDescriptor")
@@ -311,44 +306,45 @@ class AapPluginInstance(
         val svc = service ?: return false
         val n = minOf(frames, blockSize)
 
-        // Input: interleaved stereo from the two arrays. An instrument has no audio input, so nothing is written.
-        inputs.firstOrNull()?.let { input ->
-            input.buffer.clear()
-            for (i in 0 until n) {
-                input.buffer.putFloat(inLeft[i])
-                input.buffer.putFloat(inRight[i])
-            }
-            // `SharedMemory`'s buffer is the shared memory itself; the API 26 path has to copy.
-            val staging = input.bytes
-            if (staging != null) {
-                try {
-                    input.memory?.writeBytes(staging, 0, 0, n * FRAME_BYTES)
-                } catch (e: Exception) {
-                    Log.w(TAG, "writing the input port failed: $e")
-                    return false
-                }
+        // AAP inherits LV2's port model: one mono port per channel, not interleaved frames. Port 0 is the left
+        // input, 1 the right; 2 and 3 the outputs.
+        for ((slot, port) in inputs.withIndex()) {
+            port.buffer.clear()
+            val values = when (slot) {
+                0 -> inLeft
+                1 -> inRight
+                else -> null
+            } ?: continue
+            for (i in 0 until n) port.buffer.putFloat(values[i])
+            val staging = port.bytes ?: continue
+            try {
+                port.memory?.writeBytes(staging, 0, 0, n * BYTES_PER_FLOAT)
+            } catch (e: Exception) {
+                Log.w(TAG, "writing input port $slot failed: $e")
+                return false
             }
         }
 
         return try {
             svc.process(instanceId, n, PROCESS_TIMEOUT_NS)
             // Output: de-interleave.
-            val output = outputs.firstOrNull()
-            if (output != null) {
-                val staging = output.bytes
+            for ((slot, port) in outputs.withIndex()) {
+                val staging = port.bytes
                 if (staging != null) {
                     try {
-                        output.memory?.readBytes(staging, 0, 0, n * FRAME_BYTES)
+                        port.memory?.readBytes(staging, 0, 0, n * BYTES_PER_FLOAT)
                     } catch (e: Exception) {
-                        Log.w(TAG, "reading the output port failed: $e")
+                        Log.w(TAG, "reading output port $slot failed: $e")
                         return false
                     }
                 }
-                output.buffer.clear()
-                for (i in 0 until n) {
-                    outLeft[i] = output.buffer.getFloat()
-                    outRight[i] = output.buffer.getFloat()
-                }
+                port.buffer.clear()
+                val target = when (slot) {
+                    0 -> outLeft
+                    1 -> outRight
+                    else -> null
+                } ?: continue
+                for (i in 0 until n) target[i] = port.buffer.getFloat()
             }
             true
         } catch (e: Exception) {
