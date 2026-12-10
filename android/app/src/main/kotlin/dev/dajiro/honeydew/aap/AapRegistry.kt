@@ -60,7 +60,25 @@ object AapRegistry {
     @JvmStatic
     fun installedPlugins(): List<AapPluginInfo> {
         val context = appContext ?: return emptyList()
-        return AapHost(context).plugins()
+        val host = AapHost(context)
+        val plugins = host.plugins()
+        if (plugins.isEmpty()) {
+            // One row that says why, with a `#` id so the host shows it as a message and never as a plugin.
+            val why = host.diagnostic.ifEmpty { "found no AAP plugins" }
+            return listOf(
+                AapPluginInfo(
+                    pluginId = "#diag:$why",
+                    name = why,
+                    developer = "",
+                    version = "",
+                    category = "Effect",
+                    parameters = emptyList(),
+                    packageName = "",
+                    service = ComponentName("", ""),
+                ),
+            )
+        }
+        return plugins
     }
 
     private val byHandle = LinkedHashMap<Long, AapPluginInstance>()
