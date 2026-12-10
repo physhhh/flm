@@ -85,6 +85,7 @@ class AapPluginInstance(
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            trace("  onServiceConnected binder=${binder != null}")
             service = AudioPluginInterface.Stub.asInterface(binder)
             synchronized(this@AapPluginInstance) {
                 connected = true
@@ -93,6 +94,7 @@ class AapPluginInstance(
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            trace("  onServiceDisconnected")
             service = null
             connected = false
         }
@@ -123,10 +125,14 @@ class AapPluginInstance(
             throw AapException("bindService refused for ${plugin.packageName}")
         }
         synchronized(this) {
+            trace("  waiting for the service, ${timeoutMs}ms")
             val deadline = System.currentTimeMillis() + timeoutMs
             while (!connected) {
                 val left = deadline - System.currentTimeMillis()
-                if (left <= 0) throw AapException("${plugin.packageName} service did not answer in ${timeoutMs}ms")
+                if (left <= 0) {
+                    trace("  timed out waiting for the service")
+                    throw AapException("${plugin.packageName} service did not answer in ${timeoutMs}ms")
+                }
                 try {
                     (this as java.lang.Object).wait(left)
                 } catch (e: InterruptedException) {
@@ -136,11 +142,14 @@ class AapPluginInstance(
             }
         }
         val svc = service ?: throw AapException("no service for ${plugin.packageName}")
+        trace("  connected, beginCreate(${plugin.pluginId}, $sampleRate)")
         instanceId = try {
             svc.beginCreate(plugin.pluginId, sampleRate)
         } catch (e: Exception) {
+            trace("  beginCreate threw: ${e.javaClass.simpleName}: ${e.message}")
             throw AapException("beginCreate failed: $e")
         }
+        trace("  beginCreate -> $instanceId")
         if (instanceId <= 0) throw AapException("beginCreate returned $instanceId")
     }
 
