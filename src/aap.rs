@@ -252,6 +252,33 @@ pub fn close_by_plugin_id(plugin_id: &str) {
     );
 }
 
+/// Why the last `open` failed, from `AapRegistry.getLastError`; "" when it did not fail.
+///
+/// `open` returns 0 for several reasons and Rust cannot tell them apart, so the Kotlin side keeps the reason.
+pub fn last_open_error() -> String {
+    if !ensure_ready() {
+        return last_error();
+    }
+    let (Some(vm), Some(context)) = (VM.get(), CONTEXT.get()) else {
+        return String::new();
+    };
+    let Ok(mut env) = vm.attach_current_thread_permanently() else {
+        return String::new();
+    };
+    let Ok(class) = app_class(&mut env, context.as_obj(), REGISTRY) else {
+        return String::new();
+    };
+    let Ok(value) = env.call_static_method(class, "getLastError", "()Ljava/lang/String;", &[]) else {
+        return String::new();
+    };
+    let Ok(text) = value.l() else {
+        return String::new();
+    };
+    env.get_string(&text.into())
+        .map(|s| s.into())
+        .unwrap_or_default()
+}
+
 /// Every installed plugin's id, for the module browser: `AapRegistry.installedPlugins()`.
 ///
 /// Returns the ids only; names and parameter lists are the UI's business, and it can ask again.
