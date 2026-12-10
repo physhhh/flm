@@ -114,7 +114,9 @@ class AapPluginInstance(
         } catch (e: Throwable) {
             trace("  service lookup failed: ${e.javaClass.simpleName}: ${e.message}")
         }
-        val intent = Intent(AapHost.ACTION_AAP_SERVICE).setComponent(plugin.service)
+        // An explicit intent: the component alone names the service. Adding the action on top made the framework
+        // refuse the bind (`bindService -> false`) even though the service is exported, enabled and permission-free.
+        val intent = Intent().setComponent(plugin.service)
         val bound = context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
         trace("  bindService -> $bound")
         if (!bound) {
