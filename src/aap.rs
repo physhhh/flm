@@ -530,7 +530,8 @@ pub extern "system" fn Java_dev_dajiro_honeydew_aap_AapSharedMemory_nativeMap<'l
     if address == libc::MAP_FAILED {
         return std::ptr::null_mut();
     }
-    match env.new_direct_byte_buffer(address as *mut u8, size as usize) {
+    // SAFETY: `address` is a live MAP_SHARED mapping of `size` bytes; the buffer only wraps it.
+    match unsafe { env.new_direct_byte_buffer(address as *mut u8, size as usize) } {
         Ok(buffer) => buffer.into_raw(),
         Err(_) => std::ptr::null_mut(),
     }
