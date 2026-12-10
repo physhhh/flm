@@ -95,7 +95,7 @@ class AapPluginInstance(
      * Android's `bindService` is asynchronous; blocking here is what AAP hosts do, because a module cannot make
      * sound before its service answers.
      */
-    fun connect(timeoutMs: Long = 5000) {
+    fun connect(timeoutMs: Long = 2000) {
         val intent = Intent(AapHost.ACTION_AAP_SERVICE).setComponent(plugin.service)
         if (!context.bindService(intent, connection, Context.BIND_AUTO_CREATE)) {
             throw AapException("bindService refused for ${plugin.packageName}")
