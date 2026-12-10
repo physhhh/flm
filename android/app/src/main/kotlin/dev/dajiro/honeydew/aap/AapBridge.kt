@@ -42,6 +42,7 @@ object AapBridge {
      * Hands the app's context to the Rust side, which needs it to call back into [AapRegistry] when the engine
      * wants to open a plugin. Call once, from the activity, after the library is loaded.
      */
+    @JvmStatic
     fun init(context: android.content.Context) {
         AapRegistry.init(context)
         if (!ensureLoaded()) return
