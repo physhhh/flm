@@ -33,9 +33,17 @@ pub fn available() -> Vec<Available> {
     // A status row rather than an empty list: the browser drops a section with no entries, so "no plugins"
     // and "the bridge never started" looked identical — both simply absent. This says which it is.
     if !crate::aap::ready() {
+        // Say what actually failed: the bridge records it (`crate::aap::last_error`), and a bare "did not
+        // start" cost three build cycles to chase the first time.
+        let detail = crate::aap::last_error();
+        let text = if detail.is_empty() {
+            "AAP is not available: the bridge did not start".to_string()
+        } else {
+            format!("AAP failed: {detail}")
+        };
         return vec![Available {
             uid: STATUS_NOT_READY,
-            name: "AAP is not available: the bridge did not start",
+            name: crate::song::plugin::intern(&text),
             instrument: false,
         }];
     }
