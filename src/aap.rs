@@ -156,17 +156,25 @@ pub fn open(plugin_id: &str, sample_rate: i32, block_size: i32) -> i64 {
     let Ok(id) = env.new_string(plugin_id) else {
         return 0;
     };
+    // Three arguments, not four: `openByPluginId(pluginId, sampleRate, blockSize)`. Passing the context too made
+    // the JNI lookup fail with NoSuchMethodError, which is a pending exception nobody cleared — the process died
+    // before the Kotlin side ever ran (and before it could leave a trace).
     let call = env.call_static_method(
         class,
         "openByPluginId",
-        "(Landroid/content/Context;Ljava/lang/String;II)J",
+        "(Ljava/lang/String;II)J",
         &[
-            JValue::Object(context.as_obj()),
             JValue::Object(&id.into()),
             JValue::Int(sample_rate),
             JValue::Int(block_size),
         ],
     );
+    // A pending exception here would take the process down on the next JNI call; clear it and report 0.
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_describe();
+        let _ = env.exception_clear();
+        return 0;
+    }
     match call {
         Ok(value) => value.j().unwrap_or(0),
         Err(_) => 0,
@@ -241,6 +249,7 @@ pub fn close_by_plugin_id(plugin_id: &str) {
     let Ok(class) = app_class(&mut env, context.as_obj(), REGISTRY) else {
         return;
     };
+    let _ = env.exception_clear();
     let Ok(id) = env.new_string(plugin_id) else {
         return;
     };
