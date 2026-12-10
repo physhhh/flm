@@ -114,7 +114,12 @@ pub fn add(rack: &mut Rack, channel_id: i32, uid: &str, index: usize) -> Result<
     let plugin_id = plugin_id(uid).ok_or_else(|| format!("{uid} is not an AAP plugin"))?;
     let handle = crate::aap::open(plugin_id, SAMPLE_RATE, BLOCK_SIZE);
     if handle == 0 {
-        return Err(format!("{plugin_id} did not start"));
+        let why = crate::aap::last_open_error();
+        return Err(if why.is_empty() {
+            format!("{plugin_id} did not start")
+        } else {
+            format!("{plugin_id} did not start: {why}")
+        });
     }
 
     let id = rack.insert(index, PLUGIN_EFFECT);
