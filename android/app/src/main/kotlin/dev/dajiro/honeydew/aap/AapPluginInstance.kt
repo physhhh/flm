@@ -106,8 +106,18 @@ class AapPluginInstance(
      */
     fun connect(timeoutMs: Long = 2000) {
         trace("connect(${plugin.pluginId}) bind ${plugin.service.flattenToShortString()}")
+        // `bindService` returns false without saying why. Look the service up first: not found is a visibility
+        // problem (`<queries>`), `exported=false` or a permission is the plugin's, and neither is the transport.
+        try {
+            val info = context.packageManager.getServiceInfo(plugin.service, 0)
+            trace("  service: exported=${info.exported} enabled=${info.enabled} permission=${info.permission} process=${info.processName}")
+        } catch (e: Throwable) {
+            trace("  service lookup failed: ${e.javaClass.simpleName}: ${e.message}")
+        }
         val intent = Intent(AapHost.ACTION_AAP_SERVICE).setComponent(plugin.service)
-        if (!context.bindService(intent, connection, Context.BIND_AUTO_CREATE)) {
+        val bound = context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        trace("  bindService -> $bound")
+        if (!bound) {
             throw AapException("bindService refused for ${plugin.packageName}")
         }
         synchronized(this) {
