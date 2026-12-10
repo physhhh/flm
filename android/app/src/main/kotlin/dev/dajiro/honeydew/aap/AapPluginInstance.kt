@@ -14,7 +14,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.os.IBinder
+import android.os.Build
 import android.os.MemoryFile
+import android.os.SharedMemory
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import org.androidaudioplugin.AudioPluginExtensionCallback
@@ -53,14 +55,18 @@ class AapPluginInstance(
     /**
      * One audio port's shared memory.
      *
-     * `bytes` is a staging buffer, not the shared memory itself: `MemoryFile` exposes its contents only through
-     * `readBytes` / `writeBytes`, so every block is copied in and out of this array. Mapping the descriptor with
-     * `mmap` would avoid the copy, but it needs `SharedMemory` (API 27) or JNI, and the copy is small next to the
-     * binder round trip it accompanies.
+     * `SharedMemory` (API 27) is what the plugin expects: it hands over a real `ParcelFileDescriptor` and maps the
+     * same pages here, so the buffer *is* the shared memory and no copy happens per block. `MemoryFile` and its
+     * hidden `getFileDescriptor` are the API 26 fallback — the reflection there is why the plugin first answered
+     * "failed to allocate shared memory": it got a descriptor it could not map.
      */
-    private class Port(val memory: MemoryFile, val bytes: ByteArray) {
-        val buffer: ByteBuffer = ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder())
-    }
+    private class Port(
+        val shared: SharedMemory?,
+        val memory: MemoryFile?,
+        val bytes: ByteArray?,
+        val buffer: ByteBuffer,
+        val descriptor: ParcelFileDescriptor,
+    )
 
     /** Its `unique-id`: what a module stores in the song, since the handle does not survive a save. */
     val pluginId: String get() = plugin.pluginId
@@ -255,29 +261,33 @@ class AapPluginInstance(
         active = true
     }
 
-    /** A port's shared memory: a `MemoryFile` of `size` bytes, plus the staging array it is copied through. */
-    private fun allocate(size: Int): Port = Port(MemoryFile(null, size), ByteArray(size))
+    /** A port's shared memory of `size` bytes: `SharedMemory` where the platform has it, `MemoryFile` otherwise. */
+    private fun allocate(size: Int): Port {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            val shared = SharedMemory.create("honeydew-aap", size)
+            val buffer = shared.mapReadWrite() ?: throw AapException("cannot map a ${size}B shared block")
+            return Port(shared, null, null, buffer.order(ByteOrder.nativeOrder()), shared.fileDescriptor)
+        }
+        val memory = MemoryFile(null, size)
+        val bytes = ByteArray(size)
+        val method = MemoryFile::class.java.getDeclaredMethod("getFileDescriptor")
+        method.isAccessible = true
+        val fd = ParcelFileDescriptor.dup(method.invoke(memory) as java.io.FileDescriptor)
+        return Port(null, memory, bytes, ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder()), fd)
+    }
 
     /**
      * Hands one port's memory to the plugin. `MemoryFile`'s descriptor is dup'd by binder; the host keeps the
      * buffer it writes into, so the two sides share the same pages.
      */
     private fun attach(svc: AudioPluginInterface, index: Int, port: Port) {
-        val fd: ParcelFileDescriptor = try {
-            // MemoryFile has no public fd getter before API 27; the reflection is what AAP hosts do.
-            val method = MemoryFile::class.java.getDeclaredMethod("getFileDescriptor")
-            method.isAccessible = true
-            ParcelFileDescriptor.dup(method.invoke(port.memory) as java.io.FileDescriptor)
-        } catch (e: Exception) {
-            throw AapException("cannot get a descriptor for port $index: $e")
-        }
         try {
-            svc.prepareMemory(instanceId, index, fd)
+            // Binder duplicates the descriptor into the plugin's process; the host keeps its own.
+            svc.prepareMemory(instanceId, index, port.descriptor)
+            trace("  prepareMemory($index, ${port.buffer.capacity()}B) ok")
         } catch (e: Exception) {
+            trace("  prepareMemory($index) threw: ${e.javaClass.simpleName}: ${e.message}")
             throw AapException("prepareMemory($index) failed: $e")
-        } finally {
-            // The plugin's side has its own copy now.
-            fd.close()
         }
     }
 
@@ -303,12 +313,15 @@ class AapPluginInstance(
                 input.buffer.putFloat(inLeft[i])
                 input.buffer.putFloat(inRight[i])
             }
-            // The staging array is what the plugin reads: copy it into the shared memory.
-            try {
-                input.memory.writeBytes(input.bytes, 0, 0, n * FRAME_BYTES)
-            } catch (e: Exception) {
-                Log.w(TAG, "writing the input port failed: $e")
-                return false
+            // `SharedMemory`'s buffer is the shared memory itself; the API 26 path has to copy.
+            val staging = input.bytes
+            if (staging != null) {
+                try {
+                    input.memory?.writeBytes(staging, 0, 0, n * FRAME_BYTES)
+                } catch (e: Exception) {
+                    Log.w(TAG, "writing the input port failed: $e")
+                    return false
+                }
             }
         }
 
@@ -317,11 +330,14 @@ class AapPluginInstance(
             // Output: de-interleave.
             val output = outputs.firstOrNull()
             if (output != null) {
-                try {
-                    output.memory.readBytes(output.bytes, 0, 0, n * FRAME_BYTES)
-                } catch (e: Exception) {
-                    Log.w(TAG, "reading the output port failed: $e")
-                    return false
+                val staging = output.bytes
+                if (staging != null) {
+                    try {
+                        output.memory?.readBytes(staging, 0, 0, n * FRAME_BYTES)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "reading the output port failed: $e")
+                        return false
+                    }
                 }
                 output.buffer.clear()
                 for (i in 0 until n) {
@@ -354,9 +370,11 @@ class AapPluginInstance(
         }
         active = false
         instanceId = -1
-        inputs.forEach { runCatching { it.memory.close() } }
-        outputs.forEach { runCatching { it.memory.close() } }
-        midi?.let { runCatching { it.memory.close() } }
+        for (port in inputs + outputs + listOfNotNull(midi)) {
+            runCatching { port.shared?.close() }
+            runCatching { port.memory?.close() }
+            runCatching { port.descriptor.close() }
+        }
         inputs.clear()
         outputs.clear()
         midi = null
