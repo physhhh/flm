@@ -130,6 +130,7 @@ object AapRegistry {
             instance.connect()
             instance.activate()
         } catch (t: Throwable) {
+            trace("  open failed: ${t.javaClass.simpleName}: ${t.message}")
             lastError = "connect: ${t.javaClass.simpleName}: ${t.message}"
             Log.w(TAG, "cannot open ${plugin.pluginId}", t)
             runCatching { instance.close() }
