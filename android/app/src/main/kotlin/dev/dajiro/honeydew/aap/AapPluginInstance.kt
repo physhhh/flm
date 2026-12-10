@@ -138,10 +138,32 @@ class AapPluginInstance(
         // An explicit intent: the component alone names the service. Adding the action on top made the framework
         // refuse the bind (`bindService -> false`) even though the service is exported, enabled and permission-free.
         val intent = Intent().setComponent(plugin.service)
-        val bound = context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        var bound = context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
         trace("  bindService -> $bound")
         if (!bound) {
-            throw AapException("bindService refused for ${plugin.packageName}")
+            // Android 12+ refuses to bind a package it considers stopped (installed but not launched since the
+            // last reboot or force stop). Starting it once is the documented way out, and the user just tapped
+            // this plugin, so the app is in the foreground and allowed to launch it.
+            trace("  refused; starting ${plugin.packageName} and retrying")
+            val launch = context.packageManager.getLaunchIntentForPackage(plugin.packageName)
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                try {
+                    context.startActivity(launch)
+                    Thread.sleep(1200)
+                    bound = context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+                    trace("  retry bindService -> $bound")
+                } catch (e: Exception) {
+                    trace("  starting it failed: ${e.javaClass.simpleName}: ${e.message}")
+                }
+            } else {
+                trace("  no launch intent for ${plugin.packageName}")
+            }
+        }
+        if (!bound) {
+            throw AapException(
+                "bindService refused for ${plugin.packageName}: open that app once, then try again",
+            )
         }
         synchronized(this) {
             trace("  waiting for the service, ${timeoutMs}ms")
