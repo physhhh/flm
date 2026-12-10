@@ -2,10 +2,10 @@
 // This file is new (not from Honeydew upstream): one AAP plugin instance — the bound service, the shared
 // memory it processes in, and the calls the audio thread makes.
 //
-// The protocol (AAP v4, from aap-core's docs/DEVELOPERS.md): bind the service, `beginCreate(pluginId, rate)`
-// for an instance id, `prepare(frames, ports)` then `prepareMemory(index, fd)` once per shared block,
-// `activate()`, and then one `process(id, timeout)` per audio block. `destroy()` releases it. The audio thread
-// only ever touches the shared memory and the one binder call, never the Kotlin objects that set it up.
+// The protocol (aap-core's own AudioPluginInterface.aidl, not the out-of-date DEVELOPERS.md): bind the service,
+// `beginCreate(pluginId)` for an instance id, `beginPrepare` then `prepareMemory(index, fd)` per port and
+// `endPrepare(frames, rate)`, `activate()`, then one `process(id, frames, timeout)` per audio block. `destroy()`
+// releases it. The audio thread only ever touches the shared memory and the one binder call.
 
 package dev.dajiro.honeydew.aap
 
@@ -142,9 +142,9 @@ class AapPluginInstance(
             }
         }
         val svc = service ?: throw AapException("no service for ${plugin.packageName}")
-        trace("  connected, beginCreate(${plugin.pluginId}, $sampleRate)")
+        trace("  connected, beginCreate(${plugin.pluginId})")
         instanceId = try {
-            svc.beginCreate(plugin.pluginId, sampleRate)
+            svc.beginCreate(plugin.pluginId)
         } catch (e: Exception) {
             trace("  beginCreate threw: ${e.javaClass.simpleName}: ${e.message}")
             throw AapException("beginCreate failed: $e")
@@ -160,10 +160,13 @@ class AapPluginInstance(
     fun activate(portCount: Int = inputPorts + outputPorts + 1) {
         trace("activate: ports=$portCount block=$blockSize rate=$sampleRate")
         val svc = service ?: throw AapException("not connected")
+        // The real protocol has no `prepare(id, frames, ports)`: it brackets the port setup with beginPrepare and
+        // endPrepare, and hands over one shared memory descriptor per port in between.
         try {
-            svc.prepare(instanceId, blockSize, portCount)
+            svc.beginPrepare(instanceId)
         } catch (e: Exception) {
-            throw AapException("prepare failed: $e")
+            trace("  beginPrepare threw: ${e.javaClass.simpleName}: ${e.message}")
+            throw AapException("beginPrepare failed: $e")
         }
         // The audio ports, then one MIDI port (not audio, so its block is a single small page).
         var index = 0
@@ -181,10 +184,18 @@ class AapPluginInstance(
         midi = m
         attach(svc, index, m)
         try {
+            svc.endPrepare(instanceId, blockSize, sampleRate)
+        } catch (e: Exception) {
+            trace("  endPrepare threw: ${e.javaClass.simpleName}: ${e.message}")
+            throw AapException("endPrepare failed: $e")
+        }
+        try {
             svc.activate(instanceId)
         } catch (e: Exception) {
+            trace("  activate threw: ${e.javaClass.simpleName}: ${e.message}")
             throw AapException("activate failed: $e")
         }
+        trace("  activated")
         active = true
     }
 
@@ -246,7 +257,7 @@ class AapPluginInstance(
         }
 
         return try {
-            svc.process(instanceId, PROCESS_TIMEOUT_NS)
+            svc.process(instanceId, n, PROCESS_TIMEOUT_NS)
             // Output: de-interleave.
             val output = outputs.firstOrNull()
             if (output != null) {
