@@ -58,8 +58,8 @@ object AapBridge {
         if (!ensureLoaded()) return false
         return try {
             nativeAttach(handle, instance).also { ok -> Log.i(TAG, "attach($handle) -> $ok") }
-        } catch (e: Throwable) {
-            Log.w(TAG, "attach($handle) failed: $e")
+        } catch (t: Throwable) {
+            Log.w(TAG, "attach($handle) failed", t)
             false
         }
     }
